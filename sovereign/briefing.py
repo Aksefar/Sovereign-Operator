@@ -8,22 +8,13 @@ from .workers import score
 @autopilot
 def brief(db, cfg):
     """Refresh the snapshot in the caller's write transaction."""
-    rows = db.execute("""SELECT f.*, a.action_id, a.state, s.finding AS picked, d.finding AS staged
-        FROM findings f JOIN eligible ON eligible.key=f.key JOIN goals g ON f.goal=g.name
-        JOIN actions a ON f.key=a.finding AND a.tool='shortlist'
-        LEFT JOIN shortlist s ON f.key=s.finding LEFT JOIN staged d ON f.key=d.finding
-        WHERE g.active AND a.state!='rejected' ORDER BY f.created DESC""")
-    ranked = []
-    for r in rows:
-        lead = json.loads(r["lead"])
-        ranked.append((score(cfg, lead), r, lead))
-    ranked.sort(key=lambda x: x[0], reverse=True)
+    ranked = priorities(db, cfg)
     lines = [
         "What To Do Next",
         "Estimates only. Verify legality, consent, source and eligibility first. "
         "Discard anything unverifiable. No automatic external actions.",
     ]
-    for index, (rate, row, item) in enumerate(ranked[:10], 1):
+    for index, (rate, row, item) in enumerate(ranked, 1):
         next_step = (
             "Shortlisted"
             if row["picked"]
@@ -59,3 +50,17 @@ def directive(lead, note, ask):
         dict(title=lead["title"], minutes=lead["minutes"], analysis=note[:1800]),
         depth=4,
     )
+
+
+def priorities(db, cfg):
+    rows = db.execute("""SELECT f.*, a.action_id, a.state, s.finding AS picked, d.finding AS staged
+        FROM findings f JOIN eligible ON eligible.key=f.key JOIN goals g ON f.goal=g.name
+        JOIN actions a ON f.key=a.finding AND a.tool='shortlist'
+        LEFT JOIN shortlist s ON f.key=s.finding LEFT JOIN staged d ON f.key=d.finding
+        WHERE g.active AND a.state!='rejected' ORDER BY f.created DESC""")
+    ranked = []
+    for r in rows:
+        lead = json.loads(r["lead"])
+        ranked.append((score(cfg, lead), r, lead))
+    ranked.sort(key=lambda x: x[0], reverse=True)
+    return ranked[:10]

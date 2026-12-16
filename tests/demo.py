@@ -90,7 +90,12 @@ def drill(single=False):
         # JSON is a YAML subset. Only loopback endpoints are registered.
         registry.write_text(json.dumps({"models": specs}), encoding="utf-8")
         env = {k: v for k, v in os.environ.items() if not k.startswith("SO_")}
-        env.update(SO_MODELS=str(registry), SO_HOME=tmp, SO_PROVIDER="offline")
+        env.update(
+            SO_ENV_FILE=str(Path(tmp) / ".env"),
+            SO_MODELS=str(registry),
+            SO_HOME=tmp,
+            SO_PROVIDER="offline",
+        )
 
         def cli(command):
             return subprocess.check_output(

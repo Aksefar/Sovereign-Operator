@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="token" content="__TOKEN__">
+  <title>Sovereign Operator</title>
+  <link rel="icon" href="/logo.svg">
+  <link rel="stylesheet" href="/app.css">
+  <script defer src="/app.js"></script>
+</head>
+<body>
+  <aside id="side">
+    <a class="brand" href="/"><img src="/logo.svg" width="36" alt=""><span>Sovereign<b>Operator</b></span></a>
+    <nav id="nav" aria-label="Workspace"></nav>
+    <div class="instance"><svg class="icon"><use href="/icons.svg#server"/></svg><span>Local instance<small id="host"></small></span><i class="dot"></i></div>
+  </aside>
+  <button id="shade" data-action="menu" aria-label="Hide navigation"></button>
+  <main>
+    <header>
+      <button class="plain" data-action="menu" aria-label="Toggle navigation"><svg class="icon"><use href="/icons.svg#panel-left"/></svg></button>
+      <span class="divider"></span><span class="crumb">Workspace</span><span class="crumb">/</span><b id="page"></b>
+      <span class="grow"></span><span class="statusline" id="live"></span>
+      <span class="divider"></span><time id="clock"></time>
+      <a class="plain bell" href="/approvals" aria-label="Pending approvals"><svg class="icon"><use href="/icons.svg#bell"/></svg></a>
+    </header>
+    <div id="view"><p>Connecting to the local workspace…</p></div>
+  </main>
+  <dialog id="detail"></dialog>
+  <div id="toast" role="status" hidden></div>
+</body>
+</html>

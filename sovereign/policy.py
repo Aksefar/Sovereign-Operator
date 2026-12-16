@@ -137,6 +137,11 @@ def decide(db, cfg, ids, approve):
                 "UPDATE actions SET state=?,decided=?,outcome=? WHERE action_id=?",
                 (state, time.time(), outcome, aid),
             )
+            db.execute(
+                """UPDATE tasks SET state='completed',updated=? WHERE key=? AND state='awaiting_approval'
+                AND NOT EXISTS(SELECT 1 FROM actions WHERE finding=? AND state='pending')""",
+                (time.time(), key, key),
+            )
             results.append(f"{aid} {state} — {outcome}")
         brief(db, cfg)
     return results

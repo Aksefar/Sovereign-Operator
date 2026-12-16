@@ -14,3 +14,16 @@ local-leads.json
 node_modules/
 models.yaml
 models.yml
+
+# Local tooling and generated files
+venv/
+env/
+dist/
+build/
+*.egg-info/
+*.tmp
+*.log
+.coverage
+.pytest_cache/
+playwright-report/
+test-results/

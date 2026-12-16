@@ -29,6 +29,7 @@ class Workspace(unittest.TestCase):
         self.addCleanup(env.stop)
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
+        os.environ["SO_ENV_FILE"] = str(Path(tmp.name) / ".env")
         os.environ["SO_MODELS"] = str(Path(tmp.name) / "models.yaml")
         self.cfg = load(ROOT / "config.toml", tmp.name)
         self.db = connect(self.cfg)
@@ -115,6 +116,22 @@ class Recovery(Workspace):
         cycle(self.db, self.cfg)
         self.assertEqual(status(self.db)["pending"], 9)
         self.assertEqual(len(list((self.cfg.home / "proof").iterdir())), 3)
+
+    def test_kanban_transitions_and_error(self):
+        from sovereign.cockpit import board
+
+        def fail(*args):
+            states = [t["state"] for t in board(self.db)]
+            self.assertEqual(states.count("queued"), 2)
+            self.assertEqual(states.count("running"), 1)
+            raise RuntimeError("interrupted build")
+
+        with (
+            patch("sovereign.supervisor.build", side_effect=fail),
+            self.assertRaises(RuntimeError),
+        ):
+            cycle(self.db, self.cfg)
+        self.assertEqual([r["state"] for r in board(self.db)], ["failed"] * 3)
 
     def test_input_validation(self):
         lead = hunt(self.cfg, self.db)[1][0][2]

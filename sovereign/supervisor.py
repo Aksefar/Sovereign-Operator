@@ -5,15 +5,18 @@ import json
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
+from contextlib import closing
 from functools import partial
 
 from .briefing import brief, directive
 from .builder import build, review_proof
+from .config import effective
 from .policy import enqueue
 from .registry import sync
 from .router import infer
-from .store import day, sync_sources, usage, write
+from .store import connect, day, sync_sources, usage, write
 from .workers import analyze, assess_match, draft, hunt
 
 LEASE = 300
@@ -42,6 +45,10 @@ def claim(db, cfg, scheduled):
         if db.execute("SELECT 1 FROM runs WHERE status='running'").fetchone():
             if now - (state["heartbeat"] or 0) < LEASE:
                 raise Paused("Another cycle is running")
+            db.execute(
+                "UPDATE tasks SET state='failed',updated=? WHERE state IN ('running','queued')",
+                (now,),
+            )
             db.execute("""UPDATE routes SET outcome='interrupted'
                 WHERE outcome='reserved' AND run_id IN (SELECT id FROM runs WHERE status='running')""")
             db.execute(
@@ -76,6 +83,11 @@ def finish(db, cfg, run, state, detail):
     with write(db):
         touch(db, run)
         now = time.time()
+        db.execute(
+            """UPDATE tasks SET state='failed',updated=? WHERE run_id=?
+            AND state IN ('running','queued')""",
+            (now, run),
+        )
         failures = (
             db.execute("SELECT failures FROM scheduler").fetchone()[0] + 1
             if state == "failed"
@@ -95,7 +107,13 @@ def finish(db, cfg, run, state, detail):
 
 
 def cycle(db, cfg, scheduled=False, stop=None):
+    cfg = effective(db, cfg)
     run = claim(db, cfg, scheduled)
+    return execute(db, cfg, run, stop)
+
+
+def execute(db, cfg, run, stop):
+    """Continue a claimed cycle. The HTTP handler can return once the claim commits."""
     added = 0
     state = "ok"
     try:
@@ -106,6 +124,10 @@ def cycle(db, cfg, scheduled=False, stop=None):
         with write(db):
             touch(db, run)
             sync_sources(db, cfg, eligible)
+            db.executemany(
+                "INSERT INTO tasks VALUES(?,?,?,'queued',?)",
+                [(run, key, lead["title"], time.time()) for key, _, lead in candidates],
+            )
             brief(db, cfg)
         for key, goal, lead in candidates:
             if stop and stop.is_set():
@@ -113,6 +135,10 @@ def cycle(db, cfg, scheduled=False, stop=None):
                 break
             with write(db):
                 touch(db, run)
+                db.execute(
+                    "UPDATE tasks SET state='running',updated=? WHERE run_id=? AND key=?",
+                    (time.time(), run, key),
+                )
             match = assess_match(lead, ask)
             note = analyze(lead, ask, match)
             proof = build(cfg, key, lead["project"])
@@ -138,6 +164,10 @@ def cycle(db, cfg, scheduled=False, stop=None):
                     (key, run, goal, json.dumps(lead), note, pitch, proof, time.time()),
                 )
                 enqueue(db, key, lead, note, pitch)
+                db.execute(
+                    "UPDATE tasks SET state='awaiting_approval',updated=? WHERE run_id=? AND key=?",
+                    (time.time(), run, key),
+                )
             added += 1
         detail = f"{added} new findings, {3 * added} new pending actions"
         return detail + "\n" + finish(db, cfg, run, state, detail)
@@ -146,7 +176,27 @@ def cycle(db, cfg, scheduled=False, stop=None):
         raise
 
 
+def background_cycle(db, cfg, stop, *, scheduled=False):
+    """Claim synchronously so competing requests see a busy worker immediately."""
+    cfg = effective(db, cfg)
+    run = claim(db, cfg, scheduled)
+
+    def work():
+        with closing(connect(cfg, False)) as worker_db:
+            try:
+                result = execute(worker_db, cfg, run, stop)
+                print(result.splitlines()[0], flush=True)
+            except ERRORS as exc:
+                print(f"Cycle error — {exc}", file=sys.stderr, flush=True)
+
+    thread = threading.Thread(target=work, name=f"cycle-{run}")
+    thread.start()
+    return run, thread
+
+
 def daemon(db, cfg, stop):
+    # Keep reporting liveness even when a provider takes longer than one poll.
+    worker = None
     try:
         while not stop.is_set():
             try:
@@ -155,15 +205,17 @@ def daemon(db, cfg, stop):
                     (time.time(),),
                 )
                 state = db.execute("SELECT next_run FROM scheduler").fetchone()
-                if time.time() >= state[0]:
-                    result = cycle(db, cfg, True, stop)
-                    print(result.splitlines()[0], flush=True)
+                if time.time() >= state[0] and not (worker and worker.is_alive()):
+                    _, worker = background_cycle(db, cfg, stop, scheduled=True)
             except Paused:
                 pass
             except ERRORS as exc:
                 print(f"Cycle error — {exc}", file=sys.stderr, flush=True)
             stop.wait(5)
     finally:
+        stop.set()
+        if worker:
+            worker.join()
         db.execute(
             "UPDATE scheduler SET daemon_seen=?,daemon_state='stopped'", (time.time(),)
         )

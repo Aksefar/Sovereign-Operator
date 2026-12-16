@@ -7,6 +7,7 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 
 SCHEMA = """
+CREATE TABLE IF NOT EXISTS settings(name TEXT PRIMARY KEY,value INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS scheduler(
  id INTEGER PRIMARY KEY CHECK(id=1), next_run REAL DEFAULT 0, failures INTEGER DEFAULT 0,
  heartbeat REAL, daemon_seen REAL, daemon_state TEXT DEFAULT 'unknown'
@@ -39,6 +40,12 @@ CREATE TABLE IF NOT EXISTS findings(
  key TEXT PRIMARY KEY, run_id INTEGER REFERENCES runs, goal TEXT REFERENCES goals,
  lead TEXT, note TEXT, draft TEXT, proof TEXT, created REAL
 );
+CREATE TABLE IF NOT EXISTS tasks(
+ run_id INTEGER REFERENCES runs, key TEXT, title TEXT NOT NULL, state TEXT NOT NULL,
+ updated REAL NOT NULL, PRIMARY KEY(run_id,key)
+);
+CREATE INDEX IF NOT EXISTS trace_run ON routes(run_id,id);
+CREATE INDEX IF NOT EXISTS finding_run ON findings(run_id);
 CREATE TABLE IF NOT EXISTS actions(
  action_id TEXT PRIMARY KEY, finding TEXT REFERENCES findings, tool TEXT, tier TEXT,
  proposed_action TEXT, rationale TEXT, source_evidence TEXT, risk_level TEXT,

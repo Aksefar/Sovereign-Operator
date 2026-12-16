@@ -1,7 +1,7 @@
 import os
 import re
 import tomllib
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -41,19 +41,7 @@ def load(config=None, home=None):
     cfg = Settings(
         home=Path(home or os.getenv("SO_HOME", ".operator")).resolve(), **data
     )
-    for name, low, high in [
-        ("interval", 5, 604800),
-        ("max_new_per_cycle", 1, 25),
-        ("max_cycles_per_day", 1, 17280),
-        ("max_calls_per_day", 0, 100000),
-        ("max_tokens_per_day", 0, 10**9),
-        ("output_tokens", 1, 4096),
-        ("timeout", 1, 90),
-        ("point_value", 0, 10000),
-    ]:
-        n = getattr(cfg, name)
-        if type(n) is not int or not low <= n <= high:
-            raise ValueError(f"{name} must be an integer in {low}..{high}")
+    validate_limits(cfg)
     if cfg.provider not in ("offline", "ollama", "openai"):
         raise ValueError("Invalid provider")
     url = urlsplit(cfg.endpoint)
@@ -85,3 +73,52 @@ def load(config=None, home=None):
             raise ValueError("Each goal needs a unique name, kind and keywords")
         names.add(g["name"])
     return cfg
+
+
+LIMITS = {
+    name: (lo, hi)
+    for name, lo, hi in [
+        ("interval", 5, 604800),
+        ("max_new_per_cycle", 1, 25),
+        ("max_cycles_per_day", 1, 17280),
+        ("max_calls_per_day", 0, 100000),
+        ("max_tokens_per_day", 0, 10**9),
+        ("output_tokens", 1, 4096),
+        ("timeout", 1, 90),
+        ("point_value", 0, 10000),
+    ]
+}
+
+
+def validate_limits(cfg):
+    for name, (low, high) in LIMITS.items():
+        n = getattr(cfg, name)
+        if type(n) is not int or not low <= n <= high:
+            raise ValueError(f"{name} must be an integer in {low}..{high}")
+
+
+def effective(db, cfg):
+    changes = {
+        k: v for k, v in db.execute("SELECT name,value FROM settings") if k in LIMITS
+    }
+    result = replace(cfg, **changes)
+    validate_limits(result)
+    return result
+
+
+def env_path():
+    return Path(os.getenv("SO_ENV_FILE", ".env"))
+
+
+def load_environment():
+    """Never evaluate .env as shell code or export unrelated process settings."""
+    if env_path().is_file():
+        from dotenv import dotenv_values
+
+        for key, value in dotenv_values(env_path(), interpolate=False).items():
+            if (
+                key != "SO_ENV_FILE"
+                and value
+                and (key.startswith("SO_") or key.endswith(("_API_KEY", "_BASE_URL")))
+            ):
+                os.environ.setdefault(key, value)

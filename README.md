@@ -2,46 +2,59 @@
 
 A single-user, local research assistant for paid work and portfolio projects. It finds candidates, estimates their value, tests small proof artifacts and drafts pitches. You decide what to keep and perform all outreach, purchases and publishing yourself.
 
-## First run
+![Sovereign Operator with live activity, approval counts and a ranked brief](docs/cockpit.png)
 
-Use Python 3.11 or newer with SQLite. Install PyYAML for the file registry. From the repository root on Linux or WSL2, create and activate a virtual environment.
+## Install and start
 
-```sh
-python3 -m venv .venv
-. .venv/bin/activate
-python3 -m pip install -r requirements.txt
-```
+Use Python 3.11 or newer with SQLite and venv support. Internet access is required for the initial package install. The built-in web server serves the JavaScript, CSS, Inter font and Lucide icons locally. No Node.js, provider account or model download is required for the offline workflow.
 
-On Windows PowerShell use these commands and substitute `python` for `python3` below.
+**Windows** — Double-click `install.bat` once, then `start.bat`. The equivalent commands in PowerShell are
 
 ```powershell
-py -3.12 -m venv .venv
-.\.venv\Scripts\Activate.ps1
-python -m pip install -r requirements.txt
+.\install.bat
+.\start.bat
 ```
 
-Activate the same environment in each terminal. Run one cycle and inspect the results.
+**Linux, macOS or WSL2** — From the repository directory run
 
 ```sh
-python3 -m sovereign run-once
+./install.sh
+./start.sh
+```
+
+If archive extraction dropped the executable bits, run `chmod +x install.sh start.sh` first. The installer uses a private `.venv`, installs pinned runtime packages, copies the examples to `.env` and `models.yaml` only when missing, and initializes SQLite. Rerunning the installer preserves your files. On systems with multiple Python installations, ensure that `python3` or the Windows `py -3` launcher selects 3.11 or newer.
+
+Open **http://127.0.0.1:8765/** on the same machine. The launcher prints the URL, runs the scheduler in a background thread and handles web requests in the same process. Leave the terminal open. Ctrl+C stops both. Use `./start.sh --port 9000` or `.\start.bat --port 9000` if the default port is busy.
+
+A fresh workspace runs immediately and produces **3 sample findings and 9 pending decisions**. A restart respects the saved schedule. Unchanged inputs produce zero additional decisions. The default models are disabled and discovery uses local data. The sample opportunities are hypothetical, with no verified buyers or guaranteed income.
+
+## Use the cockpit
+
+| View | What you can do |
+| --- | --- |
+| Mission Control | Check daemon heartbeat, next cycle, recent runs, token counts and pending decisions. Run a cycle immediately within the existing lease, retry and budget limits. |
+| Live Activity | Filter the most recent 100 events by agent, severity or model. Pause the stream without stopping the scheduler. Select an event to inspect the session. |
+| Approval Gate | Inspect evidence and rationale before approving or rejecting an action. Decision history shows what changed. |
+| What To Do Next | Compare estimated payoff, effort and portfolio value. Jump directly to a proposal or its proof. |
+| Task Board and Sessions | Follow each lead from queued to running, awaiting approval, completed or failed. A completed review means all three decisions were recorded. No external work is implied. Select a task or run for its trace. |
+| Models & Usage | Register or toggle models. Inspect measured usage, reservations, cooldowns and fallback chains. |
+| Memory and Workspace | Read findings and drafts, open generated Python files and inspect benchmark results. The file viewer only serves the expected files for known findings. |
+| Settings | Adjust validated numeric limits stored in SQLite. They override TOML for this workspace. Changes apply on the next cycle. Edit the dashboard port in `.env` for the next launch. Credential indicators only report presence. |
+
+The browser polls the local JSON API every three seconds while visible. Live views read `/api/state`, `/api/sessions/<id>`, `/api/tasks`, `/api/approvals`, `/api/models`, `/api/settings`, `/api/memory` and `/api/artifacts/<key>/<filename>`. A manual cycle returns a run ID while work continues in the background. The dashboard checks Host, Origin and form tokens. It assumes a trusted single-user machine. Other local processes with access to the port can operate the dashboard. Do not expose it through a public proxy, tunnel or shared account.
+
+## CLI and standalone services
+
+In another terminal, activate the installed environment with `. .venv/bin/activate` on Unix or `.\.venv\Scripts\Activate.ps1` on Windows PowerShell. Use `python` in place of `python3` on Windows. Alternatively invoke `.venv\Scripts\python.exe` directly.
+
+```sh
 python3 -m sovereign status
+python3 -m sovereign run-once
 python3 -m sovereign brief
 python3 -m sovereign queue
 ```
 
-With the default config and a new workspace, expect **3 findings and 9 pending actions**, with the text benchmark first. This dry run writes local state and tests examples. It makes no network requests. The sample opportunities are hypothetical, with no verified buyers or guaranteed income. Repeating the cycle against unchanged inputs adds zero actions.
-
-Run the scheduler and the dashboard in separate terminals, in the same directory.
-
-```sh
-python3 -m sovereign daemon
-```
-
-```sh
-python3 -m sovereign web --port 8765
-```
-
-Open `http://127.0.0.1:8765/` in a browser on the same machine. Refresh for the latest snapshot. Use **Decision history** to review outcomes. The server binds to IPv4 loopback, checks Host, Origin and form tokens, escapes content and has no remote assets. It assumes a trusted single-user machine. Any local user or process able to access the port can operate the dashboard. Do not expose it through a public proxy, tunnel or shared account.
+For separate process management use `python3 -m sovereign daemon` and `python3 -m sovereign web --port 8765` in separate terminals. The combined launcher already provides both services. Use one daemon per workspace.
 
 ## Review a decision
 
@@ -74,7 +87,7 @@ python3 -m sovereign --config local.toml --home .operator/personal run-once
 python3 -m sovereign --config local.toml --home .operator/personal daemon
 ```
 
-Alternatively export `SO_CONFIG` and `SO_HOME` in each terminal. CLI paths take precedence. The leads path is relative to the config. The home path is relative to the working directory. See `.env.example` for optional process overrides. The app does not load a dotenv file. Restart services after changing TOML or exported variables. Lead and model files are reread each cycle.
+Alternatively export `SO_CONFIG` and `SO_HOME` in each terminal. CLI paths take precedence. The leads path is relative to the config. The home path is relative to the working directory. See `.env.example` for optional process overrides. The CLI reads `.env` without shell evaluation or variable interpolation. Existing shell values take precedence. Supported names start with `SO_` or end with `_API_KEY` or `_BASE_URL`. Export other custom key names in your shell. Restart services after changing TOML or exported variables. Lead and model files are reread each cycle.
 
 ### Sources and goals
 
@@ -91,8 +104,8 @@ A fresh installation uses deterministic templates until you enable models. Each 
 
 ### Three ways to register models
 
-1. **File** — Copy `models.example.yaml` to `models.yaml` beside your TOML file. Edit the model IDs, limits and `enabled` flags. All examples start disabled. Set `SO_MODELS` to select another file. Only variable names belong in YAML. The file is read with PyYAML's safe loader at each cycle and when managing models.
-2. **Dashboard** — Open **Models & routing** at `http://127.0.0.1:8765/models`. Add or toggle models and see reported usage, charged tokens, remaining allowance, cooldowns and recent fallback events. Status refreshes every 15 seconds. The add form stays open while editing.
+1. **File** — The installer creates `models.yaml` from `models.example.yaml`. For manual installation place it beside your TOML file. Edit the model IDs, limits and `enabled` flags. All examples start disabled. Set `SO_MODELS` to select another file. Only variable names belong in YAML. The file is read with PyYAML's safe loader at each cycle and when managing models.
+2. **Dashboard** — Open **Models & Usage** at `http://127.0.0.1:8765/models`. Add or toggle models and see reported usage, charged tokens, remaining allowance, cooldowns and recent fallback events. Status refreshes every three seconds. The add form stays open while editing.
 3. **CLI** — Use a unique ID per endpoint/model. CLI and dashboard entries persist in SQLite. They coexist with file entries. Duplicate IDs are rejected. Set `--enabled` explicitly or enable later.
 
 For a single local model, start Ollama and pull a model that fits your hardware. Model downloads require Internet access.
@@ -122,7 +135,7 @@ Use `toggle-model ID` to invert state. Enable/disable changes apply to the next 
 
 ### Credentials and URL format
 
-- Export `OPENAI_API_KEY` or `ANTHROPIC_API_KEY` in the processes that use the official endpoints. Both names are restricted to the corresponding default URL. The app reads keys from the process environment at call time. Restart an existing process to inherit new shell exports. Use the same environment for the daemon, CLI and web server so availability agrees.
+- Export `OPENAI_API_KEY` or `ANTHROPIC_API_KEY` in the processes that use the official endpoints. Both names are restricted to the corresponding default URL. The app reads keys from the process environment at call time. Keep `.env` private if you use it for credentials. Restart an existing process to inherit new shell exports. Use the same environment for the daemon, CLI and web server so availability agrees.
 - Use `--api-key-env CUSTOM_API_KEY` for a custom authenticated server. Supply the actual key through your secret manager. For custom credentials **added through the dashboard**, also set `CUSTOM_API_KEY_BASE_URL` in the web process to the exact base URL without a trailing slash. This binds the chosen variable to an approved destination. CLI and YAML definitions are trusted operator input. Never paste key values into URLs, forms, command lines or Git.
 - Use HTTPS for remote endpoints. Plain HTTP is restricted to loopback. URLs cannot contain credentials, query strings or fragments. Redirects are refused. Ollama appends `/api/chat`. OpenAI and compatible servers append `/chat/completions`, Anthropic appends `/messages`. For those three providers an origin without a path defaults to `/v1`. Include the whole API prefix for nonstandard paths. Compatible servers must accept non-streaming Chat Completions with `max_tokens`.
 
@@ -161,12 +174,25 @@ This runs the real `run-once` CLI twice in separate temporary homes against loop
 
 ## Development checks
 
+For the Python suite run the following commands.
+
 ```sh
 python3 -m venv .venv
 .venv/bin/python -m pip install -r requirements-dev.txt
-.venv/bin/python -m ruff check sovereign tests
-.venv/bin/python -m ruff format --check sovereign tests
+.venv/bin/python -m ruff check install.py sovereign tests
+.venv/bin/python -m ruff format --check install.py sovereign tests
 .venv/bin/python -m unittest discover -v
 ```
 
 On Windows use `.venv\Scripts\python.exe` instead of `.venv/bin/python`. Tests use temporary homes, local HTTP fixtures and a mocked board response. The bounded lifecycle test starts and stops a worker on POSIX. GitHub Actions only runs lint, formatting checks and tests. It never schedules a persistent service or uses live accounts.
+
+
+Check shell syntax with `sh -n install.sh` and `sh -n start.sh`. With Node available, run `node --check sovereign/static/app.js`. Windows CI exercises the batch installer and the launcher's bounded `--help` path. The optional browser suite drives an isolated test server and temporary SQLite home.
+
+```sh
+.venv/bin/python -m pip install playwright==1.56.0
+.venv/bin/python -m playwright install chromium --only-shell
+.venv/bin/python -m unittest -v tests.browser_smoke
+```
+
+The bundled Inter Latin variable font and Lucide icon subset are distributed under their [font](sovereign/static/Inter-LICENSE.txt) and [icon](sovereign/static/Lucide-LICENSE.txt) licenses.

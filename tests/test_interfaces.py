@@ -188,10 +188,108 @@ class Dashboard(Workspace):
         finally:
             conn.close()
 
+    def get_json(self, path):
+        code, body = self.request(path)
+        self.assertEqual(code, 200, body[:150])
+        return json.loads(body)
+
+    def post(self, path, **data):
+        token = re.search('name="token" content="([^"]+)"', self.request()[1])[1]
+        return self.request(path, urlencode({"token": token, **data}))
+
+    def test_settings_validate_and_hide_secrets(self):
+        path = self.cfg.home / ".env"
+        path.write_text("SO_PORT=8765\nOPENAI_API_KEY=fixture-private-value\n")
+        with patch.dict(os.environ, OPENAI_API_KEY="fixture-private-value"):
+            self.assertTrue(
+                self.get_json("/api/settings")["credentials"]["OPENAI_API_KEY"]
+            )
+            for view in ("/api/state", "/api/settings", "/api/models", "/settings"):
+                self.assertNotIn("fixture-private-value", self.request(view)[1])
+        self.assertEqual(self.post("/api/environment", SO_PORT="9012")[0], 200)
+        self.assertIn("SO_PORT=9012", path.read_text())
+        self.assertEqual(self.get_json("/api/settings")["port"], 9012)
+        self.assertIn("OPENAI_API_KEY=fixture-private-value", path.read_text())
+        self.assertEqual(self.post("/api/environment", SO_HOME="/other")[0], 400)
+        self.assertEqual(self.post("/api/settings", interval=0)[0], 400)
+        self.assertEqual(self.post("/api/settings", home="other")[0], 400)
+        self.assertEqual(
+            self.post("/api/settings", interval=120, max_cycles_per_day=1)[0], 200
+        )
+        self.assertEqual(self.get_json("/api/state")["interval"], 120)
+        self.assertEqual(self.post("/api/run")[0], 409)
+
+    def test_memory_artifacts_sessions_and_board(self):
+        data = self.get_json("/api/memory")[0]
+        self.assertIn("note", data)
+        base = "/api/artifacts/" + data["key"] + "/"
+        self.assertIn("def audit", self.get_json(base + "csv_audit.py")["content"])
+        self.assertEqual(
+            json.loads(self.get_json(base + "results.json")["content"])["tests"], 2
+        )
+        for invalid in [
+            base + ".env",
+            base + "../operator.sqlite3",
+            "/api/artifacts/../results.json",
+            "/.env",
+            "/app.js/../config.toml",
+        ]:
+            self.assertEqual(self.request(invalid)[0], 404)
+        self.assertEqual(self.get_json("/api/tasks")[0]["state"], "awaiting_approval")
+        for a in self.get_json("/api/approvals"):
+            self.assertEqual(
+                self.post("/decide", decision="approve", id=a["action_id"])[0], 303
+            )
+        self.assertEqual(self.get_json("/api/tasks")[0]["state"], "completed")
+        trace = self.get_json("/api/sessions/1")
+        self.assertEqual(sum(r["agent"] == "Operator" for r in trace), 3)
+        self.assertEqual(sum(r.get("outcome") == "template" for r in trace), 5)
+        self.assertTrue(all(r["run"] == 1 for r in trace))
+
+    def test_old_findings_and_crashed_worker_still_render(self):
+        self.db.execute("DELETE FROM tasks")
+        self.db.execute(
+            "INSERT INTO runs (started,ended,status) VALUES(1,2,'interrupted')"
+        )
+        self.assertEqual(self.get_json("/api/tasks")[0]["state"], "awaiting_approval")
+        self.assertTrue(
+            any(
+                "interrupted" in row["message"]
+                for row in self.get_json("/api/state")["activity"]
+            )
+        )
+
+    def test_run_control_is_async_and_exclusive(self):
+        started = threading.Event()
+        release = threading.Event()
+
+        def hold(*args):
+            started.set()
+            release.wait(5)
+            return set(), []
+
+        with patch("sovereign.supervisor.hunt", side_effect=hold):
+            try:
+                code, body = self.post("/api/run")
+                self.assertEqual(code, 202)
+                self.assertTrue(started.wait(3))
+                self.assertEqual(json.loads(body)["run_id"], 2)
+                self.assertEqual(
+                    self.get_json("/api/state")["runs"][0]["status"], "running"
+                )
+                self.assertEqual(self.post("/api/run")[0], 409)
+            finally:
+                release.set()
+        for _ in range(100):
+            if self.one("SELECT status FROM runs WHERE id=2") != "running":
+                break
+            time.sleep(0.02)
+        self.assertEqual(self.one("SELECT status FROM runs WHERE id=2"), "ok")
+
     def test_web_model_controls(self):
         code, page = self.request("/models/new")
         self.assertEqual(code, 200)
-        token = re.search('name="token" value="([^"]+)"', page)[1]
+        token = re.search('name="token" content="([^"]+)"', page)[1]
         spec = dict(
             token=token,
             id="browser",
@@ -211,12 +309,11 @@ class Dashboard(Workspace):
             400,
         )
         self.assertEqual(self.request("/models/add", urlencode(spec))[0], 303)
-        code, body = self.request("/models")
-        self.assertEqual(code, 200)
-        self.assertIn("2,500", body)
-        self.assertIn("disabled", body)
-        self.assertNotIn("<script>", body)
-        self.assertIn("Recent routing", body)
+        model = self.get_json("/api/models")["models"][0]
+        self.assertEqual(model["remaining"], 2500)
+        self.assertEqual(model["status"], "disabled")
+        self.assertNotIn("<script>", self.request("/models")[1])
+        self.assertTrue(self.get_json("/api/models")["events"])
         self.assertEqual(
             self.request(
                 "/models/toggle",
@@ -224,17 +321,19 @@ class Dashboard(Workspace):
             )[0],
             303,
         )
-        self.assertIn("Disable", self.request("/models")[1])
+        self.assertTrue(self.get_json("/api/models")["models"][0]["enabled"])
         self.assertEqual(self.one("SELECT enabled FROM models WHERE id='browser'"), 1)
 
     def test_browser_review_and_guards(self):
         code, page = self.request()
         self.assertEqual(code, 200)
-        self.assertIn("What To Do Next", page)
+        state = self.get_json("/api/state")
+        self.assertIn("What To Do Next", state["brief"]["body"])
+        self.assertIn("<script>", state["priorities"][0]["title"])
         self.assertNotIn("<script>", page)
-        self.assertIn("&lt;script&gt;", page)
+        self.assertIn('src="/app.js"', page)
         self.assertEqual(self.request(Host="other.local")[0], 403)
-        token = re.search('name="token" value="([^"]+)"', page)[1]
+        token = re.search('name="token" content="([^"]+)"', page)[1]
         form = dict(token=token, id=self.ids("stage")[0], decision="approve")
         body = urlencode(form)
         self.assertEqual(
@@ -251,8 +350,10 @@ class Dashboard(Workspace):
             form | {"id": self.ids("shortlist")[0], "decision": "reject"}
         )
         self.assertEqual(self.request("/decide", reject)[0], 303)
-        self.assertIn("rejected", self.request("/history")[1])
-        self.assertIn("No active candidates", self.request()[1])
+        self.assertIn("rejected", [r["state"] for r in self.get_json("/api/approvals")])
+        self.assertIn(
+            "No active candidates", self.get_json("/api/state")["brief"]["body"]
+        )
 
 
 class CLI(Workspace):

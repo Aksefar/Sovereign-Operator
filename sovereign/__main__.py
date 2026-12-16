@@ -1,12 +1,13 @@
 import argparse
 import json
+import os
 import signal
 import sys
 import threading
 from contextlib import closing
 
 from .briefing import brief
-from .config import load
+from .config import effective, load, load_environment
 from .policy import decide, queue
 from .registry import PROVIDERS, TASKS, TIERS, add, sync, toggle
 from .router import events, preview, roster
@@ -15,7 +16,36 @@ from .supervisor import ERRORS, cycle, daemon
 from .web import server
 
 
+def serve(cfg, port, combined, stop):
+    if not 1 <= port <= 65535:
+        raise ValueError("Invalid port")
+
+    def schedule():
+        with closing(connect(cfg, False)) as worker_db:
+            daemon(worker_db, cfg, stop)
+
+    worker = threading.Thread(target=schedule) if combined else None
+    with server(cfg, port, stop) as httpd:
+        if worker:
+            worker.start()
+        print(
+            f"Sovereign Operator · http://127.0.0.1:{port}/ · Ctrl+C to stop",
+            flush=True,
+        )
+        httpd.timeout = 0.25
+        try:
+            while not stop.is_set():
+                if worker and not worker.is_alive():
+                    raise RuntimeError("Daemon stopped unexpectedly")
+                httpd.handle_request()
+        finally:
+            stop.set()
+            if worker:
+                worker.join()
+
+
 def main():
+    load_environment()
     parser = argparse.ArgumentParser(prog="python -m sovereign")
     parser.add_argument("--config", help="TOML settings file")
     parser.add_argument("--home", help="private state and evidence directory")
@@ -27,7 +57,11 @@ def main():
     )
     for name in ("approve", "reject"):
         commands.add_parser(name).add_argument("ids", nargs="+")
-    commands.add_parser("web").add_argument("--port", type=int, default=8765)
+    commands.add_parser("init", help="Initialize the workspace without running a cycle")
+    for mode in ("start", "web"):
+        commands.add_parser(mode).add_argument(
+            "--port", type=int, default=os.getenv("SO_PORT", "8765")
+        )
     commands.add_parser("models", aliases=["list-models"])
     commands.add_parser("routes", help="Show recent routing decisions")
     model = commands.add_parser("add-model", help="Register a model in this workspace")
@@ -59,11 +93,16 @@ def main():
     args = parser.parse_args()
     cfg = load(args.config, args.home)
     stop = threading.Event()
-    if args.cmd in ("web", "daemon", "run-once"):
+    if args.cmd in ("start", "web", "daemon", "run-once"):
         for sig in (signal.SIGINT, signal.SIGTERM):
             signal.signal(sig, lambda *_: stop.set())
     with closing(connect(cfg)) as db:
+        if args.cmd not in ("start", "daemon", "web"):
+            cfg = effective(db, cfg)
         if args.cmd in (
+            "init",
+            "start",
+            "web",
             "models",
             "list-models",
             "add-model",
@@ -119,14 +158,10 @@ def main():
                 print(cycle(db, cfg, stop=stop))
             case "daemon":
                 daemon(db, cfg, stop)
-            case "web":
-                if not 1 <= args.port <= 65535:
-                    raise ValueError("Invalid port")
-                with server(cfg, args.port) as httpd:
-                    print(f"Dashboard on loopback port {args.port}", flush=True)
-                    httpd.timeout = 0.5
-                    while not stop.is_set():
-                        httpd.handle_request()
+            case "init":
+                print("SQLite initialized. No credentials required for offline mode.")
+            case "web" | "start":
+                serve(cfg, args.port, args.cmd == "start", stop)
 
 
 if __name__ == "__main__":
