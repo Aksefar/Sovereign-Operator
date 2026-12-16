@@ -18,10 +18,17 @@ CREATE TABLE IF NOT EXISTS runs(
 );
 CREATE UNIQUE INDEX IF NOT EXISTS one_worker ON runs(status) WHERE status='running';
 CREATE TABLE IF NOT EXISTS usage(
- day TEXT PRIMARY KEY, cycles INTEGER DEFAULT 0, calls INTEGER DEFAULT 0, tokens INTEGER DEFAULT 0
+ day TEXT PRIMARY KEY, cycles INTEGER DEFAULT 0, calls INTEGER DEFAULT 0, tokens INTEGER DEFAULT 0, budget_debit INTEGER DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS inputs(
+ key TEXT PRIMARY KEY,goal TEXT NOT NULL,lead TEXT NOT NULL,created REAL NOT NULL
 );
 CREATE TABLE IF NOT EXISTS models(
  id TEXT PRIMARY KEY, source TEXT NOT NULL, spec TEXT NOT NULL, enabled INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS model_limits(
+ id TEXT PRIMARY KEY REFERENCES models ON DELETE CASCADE,
+ daily_token_limit INTEGER NOT NULL, rpm_limit INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS model_health(
  id TEXT PRIMARY KEY, cooldown_until REAL DEFAULT 0, last_error TEXT, failures INTEGER DEFAULT 0
@@ -29,8 +36,8 @@ CREATE TABLE IF NOT EXISTS model_health(
 CREATE TABLE IF NOT EXISTS routes(
  id INTEGER PRIMARY KEY, created REAL NOT NULL, day TEXT NOT NULL, run_id INTEGER REFERENCES runs,
  task_type TEXT NOT NULL, complexity TEXT NOT NULL, chosen_model TEXT, reason TEXT NOT NULL,
- fallback_chain_used TEXT NOT NULL, outcome TEXT NOT NULL, prompt_tokens INTEGER DEFAULT 0,
- completion_tokens INTEGER DEFAULT 0, tokens_used INTEGER DEFAULT 0, estimated INTEGER DEFAULT 1
+ fallback_chain_used TEXT NOT NULL, outcome TEXT NOT NULL, prompt_tokens INTEGER,
+ completion_tokens INTEGER, tokens_used INTEGER GENERATED ALWAYS AS (prompt_tokens+completion_tokens), budget_debit INTEGER DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS daily_routes ON routes(day,chosen_model);
 CREATE INDEX IF NOT EXISTS minute_routes ON routes(chosen_model,created);
@@ -61,7 +68,7 @@ CREATE TABLE IF NOT EXISTS brief(id INTEGER PRIMARY KEY CHECK(id=1), created REA
 def connect(cfg, initialize=True):
     cfg.home.mkdir(mode=0o700, parents=True, exist_ok=True)
     db = sqlite3.connect(
-        cfg.home / "operator.sqlite3", timeout=10, isolation_level=None
+        cfg.home / "sovereign.sqlite3", timeout=10, isolation_level=None
     )
     db.row_factory = sqlite3.Row
     db.execute("PRAGMA foreign_keys=ON")
@@ -88,7 +95,11 @@ def day(now):
 
 def usage(db, now):
     row = db.execute("SELECT * FROM usage WHERE day=?", (day(now),)).fetchone()
-    return dict(row) if row else dict(day=day(now), cycles=0, calls=0, tokens=0)
+    return (
+        dict(row)
+        if row
+        else dict(day=day(now), cycles=0, calls=0, tokens=0, budget_debit=0)
+    )
 
 
 def status(db):
@@ -114,5 +125,9 @@ def sync_sources(db, cfg, eligible):
         ON CONFLICT(name) DO UPDATE SET spec=excluded.spec, active=1""",
         [(g["name"], json.dumps(g)) for g in cfg.goals],
     )
+    db.execute(
+        """INSERT OR IGNORE INTO goals SELECT DISTINCT goal,'{}',1 FROM inputs"""
+    )
+    db.execute("UPDATE goals SET active=1 WHERE name IN (SELECT goal FROM inputs)")
     db.execute("DELETE FROM eligible")
     db.executemany("INSERT INTO eligible VALUES(?)", ((key,) for key in eligible))

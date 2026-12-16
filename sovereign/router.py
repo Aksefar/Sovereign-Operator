@@ -39,19 +39,23 @@ def classify(task, context_tokens=0, depth=1, retries=0):
 def roster(db, now=None, *, output_tokens=1):
     now = time.time() if now is None else now
     rows = db.execute(
-        """SELECT m.*,h.cooldown_until,h.last_error,h.failures,
+        """SELECT m.*,l.daily_token_limit,l.rpm_limit,h.cooldown_until,h.last_error,h.failures,
         (SELECT COUNT(*) FROM routes r WHERE r.chosen_model=m.id AND r.created>?) AS rpm,
-        u.prompt,u.completion,u.tokens,u.calls
-        FROM models m LEFT JOIN model_health h USING(id)
+        u.prompt,u.completion,u.tokens,u.calls,u.debit
+        FROM models m LEFT JOIN model_health h USING(id) LEFT JOIN model_limits l USING(id)
         LEFT JOIN (SELECT chosen_model,sum(prompt_tokens) AS prompt,sum(completion_tokens) AS completion,
-            sum(tokens_used) AS tokens,count(*) AS calls FROM routes WHERE day=? GROUP BY chosen_model
+            sum(tokens_used) AS tokens,sum(budget_debit) AS debit,count(*) AS calls FROM routes WHERE day=? GROUP BY chosen_model
         ) u ON u.chosen_model=m.id ORDER BY m.id""",
         (now - 60, day(now)),
     )
     result = []
     for row in rows:
         m = json.loads(row["spec"])
-        remaining = max(0, m["daily_token_limit"] - (row["tokens"] or 0))
+        if row["daily_token_limit"] is not None:
+            m.update(
+                daily_token_limit=row["daily_token_limit"], rpm_limit=row["rpm_limit"]
+            )
+        remaining = max(0, m["daily_token_limit"] - (row["debit"] or 0))
         state = "ready"
         if not row["enabled"]:
             state = "disabled"
@@ -72,9 +76,10 @@ def roster(db, now=None, *, output_tokens=1):
                 last_error=row["last_error"],
                 cooldown_until=row["cooldown_until"] or 0,
                 failures=row["failures"] or 0,
-                prompt_tokens=row["prompt"] or 0,
-                completion_tokens=row["completion"] or 0,
-                tokens_used=row["tokens"] or 0,
+                prompt_tokens=row["prompt"],
+                completion_tokens=row["completion"],
+                tokens_used=row["tokens"] if row["calls"] else 0,
+                budget_debit=row["debit"] or 0,
                 calls=row["calls"] or 0,
             )
         )
@@ -111,7 +116,7 @@ def plan(db, cfg, task, complexity, charge, attempted=(), now=None):
                 reason = "insufficient daily tokens"
             elif (
                 used["calls"] >= cfg.max_calls_per_day
-                or used["tokens"] + charge > cfg.max_tokens_per_day
+                or used["budget_debit"] + charge > cfg.max_tokens_per_day
             ):
                 reason = "global budget"
         options.append(dict(m, reason=reason))
@@ -153,13 +158,13 @@ def reserve(db, cfg, run, task, level, charge, attempted, chain):
                 "specialist" if task in selected["strengths"] else "generalist"
             )
             db.execute(
-                """INSERT INTO usage(day,calls,tokens) VALUES(?,1,?)
-                ON CONFLICT(day) DO UPDATE SET calls=calls+1,tokens=tokens+excluded.tokens""",
+                """INSERT INTO usage(day,calls,budget_debit) VALUES(?,1,?)
+                ON CONFLICT(day) DO UPDATE SET calls=calls+1,budget_debit=budget_debit+excluded.budget_debit""",
                 (day(now), charge),
             )
         route_id = db.execute(
             """INSERT INTO routes(created,day,run_id,task_type,complexity,chosen_model,
-            reason,fallback_chain_used,outcome,tokens_used) VALUES(?,?,?,?,?,?,?,?,?,?)""",
+            reason,fallback_chain_used,outcome,budget_debit) VALUES(?,?,?,?,?,?,?,?,?,?)""",
             (
                 now,
                 day(now),
@@ -169,7 +174,7 @@ def reserve(db, cfg, run, task, level, charge, attempted, chain):
                 selected["id"] if selected else None,
                 reason,
                 json.dumps(chain),
-                "reserved" if selected else "template",
+                "reserved" if selected else "skipped",
                 charge if selected else 0,
             ),
         ).lastrowid
@@ -200,15 +205,15 @@ def settle(db, m, route_id, counts, error):
             "DELETE FROM model_health WHERE id=? AND cooldown_until<=?",
             (m["id"], time.time()),
         )
-        charged = sum(counts) if counts else row["tokens_used"]
+        charged = sum(counts) if counts else row["budget_debit"]
         db.execute(
-            "UPDATE usage SET tokens=tokens+? WHERE day=?",
-            (charged - row["tokens_used"], row["day"]),
+            "UPDATE usage SET tokens=tokens+?,budget_debit=budget_debit+? WHERE day=?",
+            (sum(counts) if counts else 0, charged - row["budget_debit"], row["day"]),
         )
         db.execute(
             """UPDATE routes SET outcome='ok',prompt_tokens=?,completion_tokens=?,
-            estimated=?,tokens_used=? WHERE id=?""",
-            (*(counts or (0, 0)), counts is None, charged, route_id),
+            budget_debit=? WHERE id=?""",
+            (*(counts or (None, None)), charged, route_id),
         )
 
 

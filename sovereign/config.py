@@ -57,8 +57,8 @@ def load(config=None, home=None):
         raise ValueError("Use a loopback HTTP endpoint with explicit port and no path")
     if not re.fullmatch(r"[a-zA-Z0-9_-]{0,80}", cfg.board):
         raise ValueError("Invalid board slug")
-    if not cfg.goals or len(cfg.goals) > 50:
-        raise ValueError("Define 1-50 goals")
+    if len(cfg.goals) > 50:
+        raise ValueError("Define at most 50 goals")
     names = set()
     for g in cfg.goals:
         if (

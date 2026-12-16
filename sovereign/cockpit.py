@@ -8,17 +8,18 @@ from dataclasses import replace
 from .briefing import brief, priorities
 from .builder import FILES
 from .config import LIMITS, effective, env_path, validate_limits
+from .inputs import has_sources
 from .policy import queue
 from .registry import sync
 from .router import events, roster
 from .store import status, write
 
-STEPS = {
-    "classification": ("Lead Hunter", "Classified opportunity and verification risk"),
-    "research": ("Research Analyst", "Evaluated feasibility and expected return"),
-    "coding": ("Portfolio Builder", "Reviewed the sample and benchmark"),
-    "drafting": ("Outreach Drafter", "Prepared a private draft"),
-    "reasoning": ("Brief Synthesizer", "Ranked the next verification step"),
+AGENTS = {
+    "classification": "Lead Hunter",
+    "research": "Research Analyst",
+    "coding": "Portfolio Builder",
+    "drafting": "Outreach Drafter",
+    "reasoning": "Brief Synthesizer",
 }
 
 
@@ -59,7 +60,8 @@ def activity(db, run=None):
                 "success" if ok else "error",
             )
     for r in rows("SELECT * FROM routes", "run_id", "id"):
-        agent, message = STEPS[r["task_type"]]
+        agent = AGENTS[r["task_type"]]
+        message = f"{r['task_type'].capitalize()} response received"
         chain = json.loads(r["fallback_chain_used"])
         level = "info"
         if r["outcome"] == "reserved":
@@ -67,6 +69,9 @@ def activity(db, run=None):
         elif r["outcome"] in ("failed", "interrupted"):
             level = "error"
             message = r["reason"]
+        elif r["outcome"] == "skipped":
+            message = "Inference skipped · " + r["reason"]
+            level = "warning" if chain else "info"
         elif chain:
             level = "warning"
             message = "Fallback · " + message
@@ -81,6 +86,7 @@ def activity(db, run=None):
             chain=chain,
             tokens=r["tokens_used"],
             outcome=r["outcome"],
+            debit=r["budget_debit"],
         )
     for r in rows("SELECT created,run_id,lead FROM findings", "run_id", "created"):
         record(
@@ -112,6 +118,9 @@ def board(db):
     return [
         dict(row)
         for row in db.execute("""
+        SELECT NULL AS run_id,key,json_extract(lead,'$.title') AS title,'queued' AS state,created AS updated FROM inputs
+        WHERE NOT EXISTS(SELECT 1 FROM tasks t WHERE t.key=inputs.key)
+        UNION ALL
         SELECT run_id,key,title,state,updated FROM tasks
         WHERE state!='awaiting_approval' OR key IN (SELECT key FROM eligible)
         UNION ALL
@@ -160,7 +169,12 @@ def settings(db, cfg):
         bounds=LIMITS,
         credentials={k: bool(os.getenv(k)) for k in sorted(keys)},
         port=int(env.get("SO_PORT") or os.getenv("SO_PORT", "8765")),
-        goals=[dict(name=g["name"], keywords=g["keywords"]) for g in cfg.goals],
+        goals=[dict(name=g["name"], keywords=g["keywords"]) for g in cfg.goals]
+        + [
+            dict(name=r[0], keywords=[])
+            for r in db.execute("SELECT DISTINCT goal FROM inputs")
+            if r[0] not in {g["name"] for g in cfg.goals}
+        ],
         board=cfg.board,
     )
 
@@ -225,7 +239,8 @@ def read_api(db, cfg, path):
     cards = [
         dict(
             item,
-            score=round(rate, 1),
+            score=round(rate, 1) if rate is not None else None,
+            review=r["tool"],
             goal=r["goal"],
             key=r["key"],
             note=r["note"],
@@ -245,6 +260,7 @@ def read_api(db, cfg, path):
     return dict(
         status=stats,
         online=live,
+        has_sources=has_sources(db, cfg),
         runs=runs,
         activity=activity(db),
         brief=dict(snapshot) if snapshot else None,

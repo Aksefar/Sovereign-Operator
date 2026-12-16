@@ -66,6 +66,7 @@ const endpoints = {
   "/history": "approvals",
   "/approvals": "approvals",
   "/models": "models",
+  "/models/new": "models",
   "/tasks": "tasks",
   "/memory": "memory",
   "/workspace": "memory",
@@ -81,6 +82,18 @@ const dialog = $("#detail");
 const token = $('meta[name="token"]').content;
 const runId = (id) => `#${String(id).padStart(4, "0")}`;
 function notify(text, bad = false) {
+  if (dialog.open && bad) {
+    let error = dialog.querySelector(".problem");
+    if (!error) {
+      error = document.createElement("p");
+      error.className = "problem";
+      error.setAttribute("role", "alert");
+      dialog.append(error);
+    }
+    error.textContent = text;
+    error.scrollIntoView({ block: "nearest" });
+    return;
+  }
   clearTimeout(timer);
   const el = $("#toast");
   el.textContent = text;
@@ -117,7 +130,7 @@ function metrics() {
     ${metric("Daemon status", online ? '<i class="dot"></i>Online' : "Offline", daemon_seen ? `Heartbeat <span id="beat">${ago(daemon_seen)}</span>` : "Scheduler stopped", "activity", online ? "green" : "red")}
     ${metric("Runs today", fmt(usage.cycles), `Daily limit · ${fmt(state.max_cycles)}`, "layers", "violet")}
     <a href="/approvals">${metric("Pending approvals", fmt(pending), pending ? "Awaiting your review" : "All caught up", "shield-check", "amber")}</a>
-    <a href="/models">${metric("Tokens today", fmt(usage.tokens), `of ${fmt(state.max_tokens)} daily tokens`, "cpu", "blue")}</a>
+    <a href="/models">${metric("Tokens today", usage.calls && usage.budget_debit && !usage.tokens ? "—" : fmt(usage.tokens), usage.budget_debit > usage.tokens ? `${fmt(usage.budget_debit - usage.tokens)} reserved separately` : `Reported · ${fmt(state.max_tokens)} cap`, "cpu", "blue")}</a>
   </div>`;
 }
 const agents = {
@@ -136,10 +149,10 @@ function feed(list, trace = false) {
     list
       .map((e) => {
         const [sym, color] = agents[e.agent] || ["activity", "blue"];
-        const model = e.model || (e.outcome === "template" ? "Local rules" : "");
+        const model = e.model || (e.outcome === "skipped" ? "Local rules" : "");
         const detail =
           trace && e.reason
-            ? `<small>${esc(e.reason)} · ${fmt(e.tokens)} tokens</small>
+            ? `<small>${esc(e.reason)}${usageLabel(e.tokens, e.debit)}</small>
       ${e.chain.length ? `<small>Fallback via ${esc(e.chain.join(" → "))}</small>` : ""}`
             : "";
         const content = `<span class="badge ${color}">${icon(sym)}</span>
@@ -151,7 +164,7 @@ function feed(list, trace = false) {
           ? `<div class="event">${content}</div>`
           : `<button class="event" data-action="session" data-id="${e.run}" title="Open session ${runId(e.run)}">${content}</button>`;
       })
-      .join("") || empty("No activity matches this view.")
+      .join("") || empty("No matching activity.")
   );
 }
 function filtered() {
@@ -219,8 +232,8 @@ function runs(compact = false) {
   );
 }
 function priorityMeta(p) {
-  return `<div class="meta"><span>${icon("clock-3")}${fmt(p.minutes)} min</span><span>
-    ${icon("chart-no-axes-combined")}${fmt(p.score)} pts/hr</span>${pill(p.kind === "portfolio" ? "Portfolio" : "Income", p.kind === "portfolio" ? "violet" : "green")}</div>`;
+  return `<div class="meta">${p.minutes != null ? `<span>${icon("clock-3")}${fmt(p.minutes)} min</span>` : ""}
+    ${p.score != null ? `<span>${icon("chart-no-axes-combined")}${fmt(p.score)} pts/hr</span>` : ""}${pill(p.kind === "portfolio" ? "Portfolio" : "Income", p.kind === "portfolio" ? "violet" : "green")}</div>`;
 }
 function priorities() {
   const rows = state.priorities
@@ -233,7 +246,7 @@ function priorities() {
   return panel(
     "What To Do Next",
     "compass",
-    rows || empty("No active opportunities."),
+    rows || empty("No pending directives."),
     link("/brief", "Full brief"),
     "next",
   );
@@ -241,25 +254,51 @@ function priorities() {
 function briefItem(p, i) {
   return `<article class="panel pad">
     <small>PRIORITY ${i + 1} · ${esc(p.goal)}</small><h2>${esc(p.title)}</h2>${priorityMeta(p)}
-    <p class="lead">${esc(p.step)}</p><p>${esc(p.note)}</p>
-    <p>Estimated gross payoff $${fmt(p.payoff * p.chance)} · Portfolio value ${fmt(p.points)}/5</p>
+    <p class="lead">Review · ${esc(p.review.replaceAll("_", " "))}</p><p>${esc(p.note)}</p>
+
     <p><b>Evidence</b> ${esc(p.evidence)}</p>
     <div class="buttons">${link("/approvals#" + p.key, p.shortlisted ? "Shortlisted · Review actions" : "Review actions")}${link("/workspace#" + p.key, "View proof")}</div></article>`;
 }
+
+function modelSummary() {
+  const enabled = state.models.filter((m) => m.enabled);
+  const items = state.models
+    .slice(0, 4)
+    .map(
+      (m) => `<a href="/models" class="model-mini">
+    <span><b>${esc(m.id)}</b> ${pill(m.status === "ready" ? "eligible" : m.status, m.status === "ready" ? "green" : "")}</span>
+    <small>${esc(m.model_name)} · ${fmt(m.remaining)} left</small>
+    <progress max="${Math.max(1, m.daily_token_limit)}" value="${m.budget_debit}"></progress></a>`,
+    )
+    .join("");
+  return panel(
+    "Models",
+    "cpu",
+    items
+      ? `<div class="model-list">${items}</div>`
+      : `<div class="local-mode"><span class="badge green">${icon("server")}</span><div><b>Local processing</b><p>No models registered. Inference is off.</p></div></div>`,
+    (items ? link("/models", `${enabled.length} enabled`) : "") + btn("add-model", "Add Model", "plus"),
+    "model-summary",
+  );
+}
+
 function overview() {
   const busy = state.runs[0]?.status === "running";
   const schedule = busy
     ? "Cycle in progress"
-    : state.online
-      ? `Next cycle ${state.status.next_run > Date.now() / 1000 ? utc(state.status.next_run) + " UTC" : "due"}`
-      : "Manual mode";
+    : state.online && !state.has_sources
+      ? "Waiting for input"
+      : state.online
+        ? `Next cycle ${state.status.next_run > Date.now() / 1000 ? utc(state.status.next_run) + " UTC" : "due"}`
+        : "Manual mode";
   return (
     `<div class="hero">${heading(
       `<span>${icon("clock-3")} ${schedule}</span>`,
-      btn("run", busy ? "Running…" : "Run cycle", "play", "primary", busy ? "disabled" : ""),
+      btn("add-task", "New task", "plus") +
+        btn("run", busy ? "Running…" : "Run cycle", "play", "primary", busy ? "disabled" : ""),
     )}</div>` +
     metrics() +
-    `<div class="columns">${stream(true)}<div class="stack">${priorities()}${runs(true)}</div></div>`
+    `<div class="columns"><div class="stack">${stream(true)}${modelSummary()}</div><div class="stack">${priorities()}${runs(true)}</div></div>`
   );
 }
 
@@ -302,15 +341,22 @@ function tasks() {
     failed: "Failed",
   };
   return (
-    heading("Select a task to inspect its session trace.", link("/sessions", "Sessions")) +
+    heading(
+      "Select a run to inspect its session trace.",
+      link("/sessions", "Sessions") + btn("add-task", "New task", "plus", "primary"),
+    ) +
     `<div class="board">${Object.entries(states)
       .map(([id, label]) => {
         const list = data.filter((t) => t.state === id);
         return `<section class="lane ${id}"><h3>${label} ${pill(list.length)}</h3>${list
           .map(
             (t) => `
-        <article class="panel pad"><small>RUN ${runId(t.run_id)}</small>
-        <button class="task-title" data-action="session" data-id="${t.run_id}">${esc(t.title)}</button>
+        <article class="panel pad">${
+          t.run_id
+            ? `<small>RUN ${runId(t.run_id)}</small>
+        <button class="task-title" data-action="session" data-id="${t.run_id}">${esc(t.title)}</button>`
+            : `<h3>${esc(t.title)}</h3>`
+        }
         ${id === "awaiting_approval" ? link("/approvals#" + t.key, "Review") : `<small>${ago(t.updated)}</small>`}</article>`,
           )
           .join("")}</section>`;
@@ -318,26 +364,29 @@ function tasks() {
       .join("")}</div>`
   );
 }
+
 function models() {
   const cards = data.models
     .map(
       (m) => `<article class="panel pad">
-    <div class="line"><h2>${esc(m.id)}</h2>${pill(m.status, m.status === "ready" ? "green" : m.enabled ? "amber" : "")}</div>
-    <p>${esc(m.provider)} · ${esc(m.model_name)}</p><small>${esc(m.base_url)}</small>
+    <div class="line"><h2>${esc(m.id)}</h2>${pill(m.status === "ready" ? "eligible" : m.status, m.status === "ready" ? "green" : m.enabled ? "amber" : "")}</div>
+    <p>${esc(m.provider_label || m.provider)} · ${esc(m.model_name)}</p><small>${esc(m.base_url)}</small>
     <p>${pill(m.capability_tier, "violet")} ${esc(m.strengths.join(", ") || "Generalist")}</p>
     <div class="line"><b>${fmt(m.remaining)} left</b><small>${fmt(m.daily_token_limit)} daily</small></div>
-    <progress max="${Math.max(1, m.daily_token_limit)}" value="${m.tokens_used}"></progress>
-    <p>Prompt ${fmt(m.prompt_tokens)} · Completion ${fmt(m.completion_tokens)} · Charged ${fmt(m.tokens_used)}</p>
+    <progress max="${Math.max(1, m.daily_token_limit)}" value="${m.budget_debit}"></progress>
+    <p>${m.prompt_tokens == null ? "No usage reported" : `Prompt ${fmt(m.prompt_tokens)} · Completion ${fmt(m.completion_tokens)}`} · Reserved ${fmt(m.budget_debit - (m.tokens_used ?? 0))}</p>
     <p>RPM ${m.rpm}/${m.rpm_limit} · Priority ${m.priority} · Calls ${m.calls}</p>
     ${m.last_error ? `<p>${esc(m.last_error)} · Retry after ${stamp(m.cooldown_until)}</p>` : ""}
-    ${btn("toggle", m.enabled ? "Disable" : "Enable inference", "zap", "", `data-id="${esc(m.id)}" data-enable="${m.enabled ? "no" : "yes"}"`)}
+    <div class="buttons">${btn("toggle", m.enabled ? "Disable" : "Enable inference", "zap", "", `data-id="${esc(m.id)}" data-enable="${m.enabled ? "no" : "yes"}"`)}
+    ${btn("limits", "Edit limits", null, "", `data-id="${esc(m.id)}"`)}
+    ${btn("test", "Test connection", null, "", `data-id="${esc(m.id)}"`)}</div>
     </article>`,
     )
     .join("");
   const log = data.events
     .map(
       (e) => `<div class="trace">
-    <small>${stamp(e.created)} · ${esc(e.task_type)} · ${fmt(e.tokens_used)} ${e.estimated && e.tokens_used ? "reserved" : "tokens"}</small>
+    <small>${stamp(e.created)} · ${esc(e.task_type)} · ${esc(e.complexity)}${usageLabel(e.tokens_used, e.budget_debit)}</small>
     <p>${esc([...e.fallback_chain_used, e.chosen_model || "Local rules"].join(" → "))}</p>
     ${pill(e.outcome, e.outcome === "failed" ? "red" : "")} ${esc(e.reason)}</div>`,
     )
@@ -345,47 +394,121 @@ function models() {
   return (
     heading(
       "Enabling inference authorizes data sharing and potentially billable calls.",
-      `<a class="button primary" href="/models/new">${icon("plus")}Add model</a>`,
+      btn("add-model", "Add Model", "plus", "primary"),
     ) +
     `<div class="grid">${cards || empty("No registered models. Local rules are active.")}</div>` +
     panel("Recent routing", "workflow", log || empty("No routing events yet."))
   );
 }
+function usageLabel(tokens, debit) {
+  if (tokens != null) return ` · ${fmt(tokens)} tokens`;
+  return debit ? ` · Usage unknown · ${fmt(debit)} reserved` : "";
+}
 const field = (label, name, value = "", type = "text", attributes = "") =>
   `<label>${label}<input type="${type}" name="${name}" value="${esc(value)}" ${attributes}></label>`;
 const choice = (label, name, options) =>
-  `<label>${label}<select name="${name}">${options.map((o) => `<option>${o}</option>`).join("")}</select></label>`;
-function addModel() {
-  return (
-    heading(
-      "Keys stay in your environment. Use the variable name only.",
-      link("/models", "Model registry"),
-      "Add model",
-    ) +
-    `
-    <form class="panel pad" action="/models/add" method="post">
-    <div class="fields">
-    ${field("Registry ID", "id", "", "text", "required maxlength=64")}
-    ${choice("Provider", "provider", ["ollama", "openai", "anthropic", "openai_compatible"])}
-    ${field("Model name", "model_name", "", "text", "required")}
-    ${choice("Capability tier", "capability_tier", ["fast", "balanced", "frontier"])}
-    ${field("Base URL", "base_url", "", "url", 'placeholder="Provider default"')}
-    ${field("API key environment variable", "api_key_env", "", "text", 'placeholder="Variable name only"')}
-    ${field("Priority", "priority", 0, "number", "required")}
-    ${field("Requests per minute", "rpm_limit", 30, "number", "min=1 required")}
-    ${field("Daily token limit", "daily_token_limit", 32000, "number", "min=0 required")}
-    ${field("Strengths, comma separated", "strengths", "", "text", 'placeholder="reasoning, research"')}
-    </div><p>Strengths include classification, research, coding, reasoning and drafting. For a custom credential, set the matching NAME_BASE_URL in the web environment first.</p>
-    <label class="inline"><input name="enabled" type="checkbox" value="yes"> Enable inference and authorize sharing task data and using tokens</label>
-    <button class="primary">Register model</button></form>`
+  `<label>${label}<select name="${name}" aria-label="${esc(label)}" required>${Object.entries(options)
+    .map(([v, o]) => `<option value="${v}">${o}</option>`)
+    .join("")}</select></label>`;
+const providers = {
+  ollama: "Ollama",
+  openai: "ChatGPT / OpenAI API",
+  anthropic: "Claude / Anthropic API",
+  openai_compatible: "Custom / OpenAI-compatible",
+};
+const defaults = {
+  ollama: "http://127.0.0.1:11434",
+  openai: "https://api.openai.com/v1",
+  anthropic: "https://api.anthropic.com/v1",
+  openai_compatible: "",
+};
+function limitFields(m) {
+  return `${field("Daily token limit", "daily_token_limit", m.daily_token_limit, "number", "min=0 max=1000000000 required")}
+          ${field("Requests per minute", "rpm_limit", m.rpm_limit, "number", "min=1 max=100000 required")}`;
+}
+function editLimits(m) {
+  inspect(
+    "Edit limits · " + m.id,
+    `<form class="pad" action="/models/limits" method="post">
+  <input type="hidden" name="id" value="${esc(m.id)}">
+  <div class="fields">${limitFields(m)}</div>
+  <p>Workspace overrides apply immediately. Usage resets at midnight UTC.</p>
+  <button class="primary" type="submit">Save limits</button></form>`,
   );
 }
+function addModel() {
+  inspect(
+    "Add Model",
+    `
+    <form class="pad" action="/models/add" method="post" autocomplete="off">
+    <div class="fields">
+    ${choice("Provider", "provider", providers)}
+    ${field("Registry ID", "id", "", "text", 'required maxlength=64 pattern="[a-zA-Z0-9][a-zA-Z0-9_.\\-]*"')}
+    ${field("Base URL", "base_url", defaults.ollama, "url", "required")}
+    ${field("Provider label (optional)", "provider_label", "", "text", "maxlength=80")}
+    </div>
+    <div id="login" hidden><p>OpenAI API calls require an API key. A ChatGPT subscription covers supported CLI sessions separately.</p>
+      <button type="button" data-action="cli">Check Codex sign-in</button><span id="cli-status"></span></div>
+    <div class="fields">
+    ${field("API key", "api_key", "", "password", 'autocomplete="new-password" maxlength=4096')}
+    ${field("Or environment variable", "api_key_env", "", "text", 'pattern="[A-Za-z_][A-Za-z0-9_]*"')}
+    </div>
+    <p id="credential-note"></p>
+    <div class="lookup">${field("Model name or custom ID", "model_name", "", "text", 'required maxlength=256 list="catalog"')}
+    <datalist id="catalog"></datalist>
+    <button type="button" data-action="catalog">Load models</button></div>
+    <small id="lookup-status" role="status"></small>
+    <div class="fields">
+    ${choice("Capability tier", "capability_tier", { fast: "Fast", balanced: "Balanced", frontier: "Frontier" })}
+    ${field("Priority", "priority", 0, "number", "required min=-100000 max=100000")}
+    ${limitFields({ daily_token_limit: 32000, rpm_limit: 30 })}
+    </div>
+    <fieldset><legend>Strengths</legend><div class="buttons">${["classification", "research", "coding", "reasoning", "drafting"].map((s) => `<label class="inline"><input name="strengths" type="checkbox" value="${s}">${s}</label>`).join("")}</div></fieldset>
+    <label class="inline"><input name="enabled" type="checkbox" value="yes"> Enable inference and authorize sharing task data and using tokens</label>
+    <button class="primary" type="submit">Register model</button></form>`,
+  );
+  providerOptions(dialog.querySelector("form"));
+}
+function providerOptions(form) {
+  const provider = form.elements.provider.value;
+  form.elements.base_url.value = defaults[provider];
+  form.elements.api_key.value = "";
+  form.elements.api_key_env.value = "";
+  form.elements.model_name.value = "";
+  $("#catalog").replaceChildren();
+  $("#lookup-status").textContent = "";
+  $("#login").hidden = provider !== "openai";
+  const env = { openai: "OPENAI_API_KEY", anthropic: "ANTHROPIC_API_KEY" }[provider];
+  $("#credential-note").textContent =
+    (env ? `Default credential is ${env}. ` : "Keys are optional for local servers. ") +
+    "Pasted keys are saved in your private .env. For a custom variable, pin its destination with NAME_BASE_URL.";
+}
+function addTask() {
+  inspect(
+    "New task",
+    `<form class="pad" method="post" action="/api/tasks">
+  <div class="fields">${field("Goal", "goal", "", "text", "required maxlength=240")}${field("Task title", "title", "", "text", "required maxlength=240")}</div>
+  <label>Evidence or source<textarea name="evidence" required maxlength="1200" rows="3"></textarea></label>
+  <label>Requested next step<textarea name="step" required maxlength="500" rows="2"></textarea></label>
+  <div class="fields">${choice("Category", "kind", { income: "Income", portfolio: "Portfolio" })}
+    ${choice("Approval scope", "action", { "": "Select an action", shortlist: "Private shortlist", stage: "Stage a private draft", message: "Message · manual", publish: "Publish · manual", spend: "Spending · manual", order: "Order · manual", production: "Production · manual", account: "Account change · manual", external_write: "External write · manual" })}</div>
+  <details><summary>Optional estimates for ranking</summary><div class="fields">
+    ${field("Minutes", "minutes", "", "number", "min=1 max=100000")}
+    ${field("Portfolio points (0–5)", "points", "", "number", "min=0 max=5 step=any")}
+    ${field("Payoff ($)", "payoff", "", "number", "min=0 max=1000000 step=any")}
+    ${field("Probability (0–1)", "chance", "", "number", "min=0 max=1 step=any")}
+  </div></details>
+  <p>Processed on the next cycle. Enabled models may receive task details. External actions always require manual execution.</p>
+  <button class="primary" type="submit">Queue task</button></form>`,
+  );
+}
+
 function memory() {
   const files = page === "/workspace";
   return (
     heading(
       files
-        ? "Read-only Python examples, tests and benchmark results."
+        ? "Local evidence checks, tests and measured runtimes."
         : "Stored findings, evidence and private drafts.",
     ) +
     `<div class="grid">${
@@ -405,7 +528,7 @@ function memory() {
     }
     </article>`,
         )
-        .join("") || empty("Run a discovery cycle to create proof artifacts.")
+        .join("") || empty("No findings yet.")
     }</div>`
   );
 }
@@ -442,7 +565,7 @@ function settings() {
       .join("")}
     </article></div><article class="panel pad"><h2>Goals &amp; sources</h2>
     <p>Local leads · ${data.board ? "Greenhouse " + esc(data.board) : "Board disabled"}</p>
-    ${data.goals.map((g) => `<p>${esc(g.name)} · ${esc(g.keywords.join(", "))}</p>`).join("")}</article>`
+    ${data.goals.map((g) => `<p>${esc(g.name)} · ${esc(g.keywords.join(", ") || "Direct input")}</p>`).join("")}</article>`
   );
 }
 function render() {
@@ -467,9 +590,8 @@ function render() {
         `<div class="stack">${state.priorities.map(briefItem).join("") || empty("No active candidates.")}</div>`
       );
     case "/models":
-      return models();
     case "/models/new":
-      return addModel();
+      return models();
     case "/memory":
     case "/workspace":
       return memory();
@@ -510,6 +632,9 @@ async function refresh(force = false) {
       state.status.pending,
       state.status.usage,
       state.online,
+      state.has_sources,
+      state.max_tokens,
+      state.max_cycles,
       state.activity,
       state.priorities,
       state.models,
@@ -519,12 +644,14 @@ async function refresh(force = false) {
     if (
       first ||
       force ||
-      (signature !== previous &&
-        !document.activeElement?.matches("select,input") &&
-        !["/settings", "/models/new"].includes(page))
+      (signature !== previous && !document.activeElement?.matches("select,input") && page !== "/settings")
     ) {
       redraw();
       previous = signature;
+      if (first && page === "/models/new") {
+        history.replaceState(null, "", "/models");
+        addModel();
+      }
       if (first && location.hash) {
         const target = [...document.querySelectorAll("[data-key]")].find(
           (el) => el.dataset.key === location.hash.slice(1),
@@ -549,6 +676,7 @@ function inspect(name, body) {
   dialog.scrollTop = 0;
 }
 document.addEventListener("change", (event) => {
+  if (event.target.name === "provider") providerOptions(event.target.form);
   const name = event.target.dataset.filter;
   if (name) {
     filter[name] = event.target.value;
@@ -585,6 +713,62 @@ document.addEventListener("click", async (event) => {
         inspect(file.name, `<pre>${esc(file.content)}</pre>`);
         return;
       }
+
+      case "add-model":
+        addModel();
+        return;
+      case "add-task":
+        addTask();
+        return;
+      case "limits":
+        editLimits(data.models.find((m) => m.id === id));
+        return;
+      case "test": {
+        button.textContent = "Checking…";
+        try {
+          const result = await request("/models/test", { id });
+          notify(
+            `${id} · ${result.available ? "Available in provider catalog" : "Endpoint reached, model absent from catalog"}`,
+            !result.available,
+          );
+        } catch (error) {
+          notify(id + " · " + error.message, true);
+        } finally {
+          button.textContent = "Test connection";
+        }
+        return;
+      }
+      case "cli": {
+        const status = $("#cli-status");
+        status.textContent = "Checking…";
+        status.textContent = (await request("/models/cli-status", {})).status;
+        return;
+      }
+      case "catalog": {
+        const form = button.form,
+          fields = new FormData(form);
+        if (!form.elements.base_url.reportValidity()) return;
+        if (fields.get("api_key") && fields.get("api_key_env"))
+          throw new Error("Choose one credential source.");
+        const list = $("#catalog"),
+          status = $("#lookup-status");
+        list.replaceChildren();
+        status.textContent = "Reading provider catalog…";
+        const query = Object.fromEntries(
+          ["provider", "base_url", "api_key", "api_key_env"].map((k) => [k, fields.get(k)]),
+        );
+        try {
+          const { names } = await request("/models/catalog", query);
+          if (form.elements.base_url.value !== query.base_url) return;
+          for (const name of names) list.append(new Option(name, name));
+          status.textContent = `${names.length} models returned. Select a model or type an ID.`;
+          form.elements.model_name.focus();
+        } catch {
+          status.textContent =
+            "Catalog unavailable. Check the URL and credential, or enter a model ID manually.";
+        }
+        return;
+      }
       case "toggle":
         await request("/models/toggle", { id, enabled: enable });
         notify(`Model ${enable === "yes" ? "enabled" : "disabled"}`);
@@ -608,27 +792,40 @@ document.addEventListener("click", async (event) => {
     button.disabled = false;
   }
 });
+
+dialog.addEventListener("close", () => dialog.replaceChildren());
 document.addEventListener("submit", async (event) => {
   event.preventDefault();
   const form = event.target;
-  const submit = form.querySelector("button");
+  const submit = event.submitter || form.querySelector('button[type="submit"]');
+  const path = form.getAttribute("action");
+  const values = new FormData(form);
   submit.disabled = true;
   try {
-    await request(form.getAttribute("action"), new FormData(form));
-    if (page === "/models/new") {
-      location.href = "/models";
-      return;
+    if (path === "/models/add") {
+      if (values.get("api_key") && values.get("api_key_env"))
+        throw new Error("Choose one credential source.");
+      values.set("strengths", values.getAll("strengths").join(","));
     }
-    notify(
-      form.action.endsWith("environment") ? "Port saved. Restart to apply." : "Workspace settings saved",
-    );
-    if (!form.action.endsWith("environment")) await refresh(true);
+    if (path === "/api/tasks" && Boolean(values.get("payoff")) !== Boolean(values.get("chance")))
+      throw new Error("Include both payoff and probability or leave both empty.");
+    await request(path, values);
+    if (dialog.contains(form)) dialog.close();
+    const messages = {
+      "/api/environment": "Port saved. Restart to apply.",
+      "/models/add": "Model registered",
+      "/models/limits": "Limits updated",
+      "/api/tasks": "Task saved. Run a cycle to process queued work.",
+    };
+    notify(messages[path] || "Workspace settings saved");
+    if (path !== "/api/environment") await refresh(true);
   } catch (error) {
     notify(error.message, true);
   } finally {
     submit.disabled = false;
   }
 });
+
 tick();
 refresh();
 setInterval(tick, 1000);

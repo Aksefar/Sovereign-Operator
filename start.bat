@@ -2,7 +2,7 @@
 setlocal
 cd /d "%~dp0" || exit /b 1
 if not exist ".venv\Scripts\python.exe" goto failed
-".venv\Scripts\python.exe" -m sovereign start %*
+".venv\Scripts\python.exe" -m sovereign desktop %*
 if errorlevel 1 goto failed
 exit /b 0
 :failed

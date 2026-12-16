@@ -10,8 +10,10 @@ from urllib.parse import parse_qs
 
 from .cockpit import change_port, read_api, update
 from .config import effective
+from .inputs import submit
 from .model_ui import change
 from .policy import decide
+from .providers import CatalogError
 from .store import connect
 from .supervisor import ERRORS, Paused, background_cycle
 
@@ -132,7 +134,7 @@ def server(cfg, port, stop=None):
                 return self.send_error(400)
             try:
                 size = int(self.headers.get("Content-Length", "0"))
-                if not 0 < size <= 8192:
+                if not 0 < size <= 32768:
                     return self.send_error(413)
                 fields = parse_qs(self.rfile.read(size).decode(), strict_parsing=True)
                 if not secrets.compare_digest(fields.pop("token", [""])[0], token):
@@ -141,6 +143,9 @@ def server(cfg, port, stop=None):
                     current = effective(db, cfg)
                     if self.path == "/api/run":
                         return self.reply(202, {"run_id": self.server.run_cycle(db)})
+                    if self.path == "/api/tasks":
+                        key = submit(db, **{k: v[0] for k, v in fields.items()})
+                        return self.reply(200, dict(key=key))
                     if self.path == "/api/settings":
                         update(db, current, fields)
                     elif self.path == "/api/environment":
@@ -150,10 +155,21 @@ def server(cfg, port, stop=None):
                         if decision not in ("approve", "reject"):
                             return self.send_error(400)
                         decide(db, current, fields["id"], decision == "approve")
-                    elif self.path in ("/models/add", "/models/toggle"):
-                        change(db, current, self.path, fields)
+                    elif self.path in (
+                        "/models/add",
+                        "/models/toggle",
+                        "/models/limits",
+                        "/models/test",
+                        "/models/catalog",
+                        "/models/cli-status",
+                    ):
+                        result = change(db, current, self.path, fields)
+                        if result is not None:
+                            return self.reply(200, result)
                     else:
                         return self.send_error(404)
+            except CatalogError as exc:
+                return self.reply(400, {"error": str(exc)})
             except Paused as exc:
                 return self.reply(409, {"error": str(exc)})
             except ERRORS:

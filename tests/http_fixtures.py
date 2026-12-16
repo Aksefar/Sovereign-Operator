@@ -1,4 +1,4 @@
-"""Reproducible offline failover drill. Run with python -m tests.demo."""
+"""Local HTTP fixtures for router tests."""
 
 import json
 import os
@@ -9,8 +9,11 @@ from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+from tests.fixtures import inputs
 from tests.test_interfaces import serving
 from tests.test_operator import ROOT
+
+FRONTIER_LIMIT = 1024
 
 
 @contextmanager
@@ -20,6 +23,19 @@ def endpoints():
     class Chat(BaseHTTPRequestHandler):
         def log_message(self, *args):
             pass
+
+        def do_GET(self):
+            records.append((self.path, None, None, self.headers))
+            if self.path == "/api/tags":
+                response = dict(models=[dict(name="local:latest")])
+            elif self.path == "/v1/models":
+                response = dict(data=[dict(id="custom")])
+            else:
+                self.send_error(404)
+                return
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(json.dumps(response).encode())
 
         def do_POST(self):
             payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
@@ -49,8 +65,8 @@ def endpoints():
             else:
                 if name == "capped":
                     # Simulate exactly consuming the configured budget in one request.
-                    prompt = len(payload["messages"][0]["content"].encode()) + 256
                     completion = payload["max_completion_tokens"]
+                    prompt = FRONTIER_LIMIT - completion
                 response = dict(
                     choices=[dict(message=dict(content=text))],
                     usage=dict(prompt_tokens=prompt, completion_tokens=completion),
@@ -82,7 +98,7 @@ def drill(single=False):
         if not single:
             specs.extend(
                 [
-                    model(url, "capped", priority=30, daily_token_limit=1075),
+                    model(url, "capped", priority=30, daily_token_limit=FRONTIER_LIMIT),
                     model(url, "limited", priority=20),
                     model(url, "secondary", provider="anthropic", priority=10),
                 ]
@@ -95,6 +111,7 @@ def drill(single=False):
             SO_MODELS=str(registry),
             SO_HOME=tmp,
             SO_PROVIDER="offline",
+            SO_CONFIG=inputs(ROOT, tmp),
         )
 
         def cli(command):
@@ -114,29 +131,3 @@ def drill(single=False):
             pending=len(json.loads(cli("queue"))),
             calls=[r[1] for r in records],
         )
-
-
-if __name__ == "__main__":
-    for single in (False, True):
-        report = drill(single)
-        print("Single model" if single else "Mixed models")
-        print(report["brief"] if not single else report["brief"].splitlines()[0])
-        for r in report["routes"]:
-            print(
-                r["task_type"],
-                r["chosen_model"],
-                r["outcome"],
-                r["reason"],
-                r["fallback_chain_used"],
-                r["tokens_used"],
-            )
-        print("Pending", report["pending"])
-        for m in report["models"]:
-            print(
-                m["id"],
-                m["status"],
-                m["tokens_used"],
-                "charged,",
-                m["remaining"],
-                "left",
-            )

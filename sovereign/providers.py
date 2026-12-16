@@ -13,6 +13,10 @@ class NoRedirect(HTTPRedirectHandler):
         return None
 
 
+class CatalogError(ValueError):
+    """Sanitized operator-visible failure with no provider body."""
+
+
 class ProviderError(Exception):
     def __init__(self, reason, wait=0):
         self.reason = reason
@@ -41,11 +45,12 @@ def decode(response):
     return json.loads(raw)
 
 
-def post(base, path, payload, headers, timeout):
-    data = json.dumps(payload).encode()
+def request(base, path, payload, headers, timeout):
+    data = json.dumps(payload).encode() if payload is not None else None
+    method = "POST" if data else "GET"
     url = urlsplit(base)
     if url.scheme == "https":
-        request = Request(base + path, data, headers, method="POST")
+        request = Request(base + path, data, headers, method=method)
         try:
             with build_opener(NoRedirect).open(request, timeout=timeout) as response:
                 return decode(response)
@@ -54,11 +59,84 @@ def post(base, path, payload, headers, timeout):
                 return decode(error)
     conn = http.client.HTTPConnection(url.hostname, url.port, timeout=timeout)
     try:
-        conn.request("POST", url.path + path, data, headers)
+        conn.request(method, url.path + path, data, headers)
         with conn.getresponse() as response:
             return decode(response)
     finally:
         conn.close()
+
+
+def auth(m, secret=None):
+    provider = m["provider"]
+    headers = {"Content-Type": "application/json"}
+    key = secret or (os.getenv(m["api_key_env"]) if m["api_key_env"] else None)
+    if (
+        not secret
+        and m["api_key_env"].startswith("SO_PRIVATE_")
+        and os.getenv(m["api_key_env"] + "_BASE_URL") != m["base_url"]
+    ):
+        raise ProviderError("credential destination mismatch")
+    if m["api_key_env"] and not key:
+        raise ProviderError("missing credential")
+    if key:
+        if not key.isascii() or not key.isprintable():
+            raise ProviderError("invalid credential")
+        if provider == "anthropic":
+            headers["x-api-key"] = key
+        else:
+            headers["Authorization"] = "Bearer " + key
+    if provider == "anthropic":
+        headers["anthropic-version"] = "2023-06-01"
+    return headers
+
+
+def catalog(m, cfg, secret=None):
+    """Read model metadata only. Don't run a prompt or trust error bodies."""
+    base = m["base_url"]
+    ollama = m["provider"] == "ollama"
+    path = (
+        "/api/tags" if ollama else ("/models" if urlsplit(base).path else "/v1/models")
+    )
+    try:
+        headers = auth(m, secret)
+        obj = request(base, path, None, headers, min(cfg.timeout, 8))
+        results = obj["models" if ollama else "data"]
+        names = [item["name" if ollama else "id"] for item in results]
+        key = secret or os.getenv(m["api_key_env"])
+        return sorted(
+            {
+                n
+                for n in names
+                if isinstance(n, str)
+                and n.isprintable()
+                and 0 < len(n) <= 256
+                and not (key and key in n)
+            }
+        )
+    except ProviderError as error:
+        raise CatalogError(error.reason) from None
+    except (
+        OSError,
+        http.client.HTTPException,
+        ValueError,
+        TypeError,
+        KeyError,
+        AttributeError,
+        RecursionError,
+    ):
+        raise CatalogError("Endpoint unreachable or invalid model catalog") from None
+
+
+def check_model(db, cfg, model_id):
+    row = db.execute("SELECT spec FROM models WHERE id=?", (model_id,)).fetchone()
+    if not row:
+        raise ValueError("Unknown model ID")
+    model = json.loads(row[0])
+    names = catalog(model, cfg)
+    name = model["model_name"]
+    return name in names or (
+        model["provider"] == "ollama" and name + ":latest" in names
+    )
 
 
 def complete(m, prompt, cfg):
@@ -68,17 +146,7 @@ def complete(m, prompt, cfg):
         messages=[dict(role="user", content=prompt)],
         stream=False,
     )
-    headers = {"Content-Type": "application/json"}
-    key = os.getenv(m["api_key_env"]) if m["api_key_env"] else None
-    if m["api_key_env"] and not key:
-        raise ProviderError("missing credential")
-    if key:
-        if "\r" in key or "\n" in key:
-            raise ProviderError("invalid credential")
-        if provider == "anthropic":
-            headers["x-api-key"] = key
-        else:
-            headers["Authorization"] = "Bearer " + key
+    headers = auth(m)
     base = m["base_url"]
     prefix = "" if urlsplit(base).path else "/v1"
     if provider == "ollama":
@@ -87,7 +155,6 @@ def complete(m, prompt, cfg):
     elif provider == "anthropic":
         path = prefix + "/messages"
         payload["max_tokens"] = cfg.output_tokens
-        headers["anthropic-version"] = "2023-06-01"
     else:
         path = prefix + "/chat/completions"
         field = (
@@ -96,7 +163,7 @@ def complete(m, prompt, cfg):
             else "max_tokens"
         )
         payload[field] = cfg.output_tokens
-    obj = post(base, path, payload, headers, cfg.timeout)
+    obj = request(base, path, payload, headers, cfg.timeout)
     if provider == "ollama":
         text = obj["message"]["content"]
         counts = obj.get("prompt_eval_count"), obj.get("eval_count")
@@ -118,4 +185,8 @@ def complete(m, prompt, cfg):
     measured = (
         all(type(n) is int and 0 <= n <= 10**9 for n in counts) and sum(counts) > 0
     )
+    if m["api_key_env"]:
+        key = os.getenv(m["api_key_env"])
+        if key:
+            text = text.replace(key, "••••••••")
     return text, counts if measured else None

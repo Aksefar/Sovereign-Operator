@@ -13,6 +13,7 @@ from functools import partial
 from .briefing import brief, directive
 from .builder import build, review_proof
 from .config import effective
+from .inputs import has_sources
 from .policy import enqueue
 from .registry import sync
 from .router import infer
@@ -114,7 +115,7 @@ def cycle(db, cfg, scheduled=False, stop=None):
 
 def execute(db, cfg, run, stop):
     """Continue a claimed cycle. The HTTP handler can return once the claim commits."""
-    added = 0
+    added = pending = 0
     state = "ok"
     try:
         # Goal -> matching leads -> analysis -> tested proof -> draft -> decisions.
@@ -139,9 +140,10 @@ def execute(db, cfg, run, stop):
                     "UPDATE tasks SET state='running',updated=? WHERE run_id=? AND key=?",
                     (time.time(), run, key),
                 )
+            lead = dict(lead, goal=goal)
             match = assess_match(lead, ask)
             note = analyze(lead, ask, match)
-            proof = build(cfg, key, lead["project"])
+            proof = build(cfg, key, lead)
             if stop and stop.is_set():
                 state = "interrupted"
                 break
@@ -169,7 +171,11 @@ def execute(db, cfg, run, stop):
                     (time.time(), run, key),
                 )
             added += 1
-        detail = f"{added} new findings, {3 * added} new pending actions"
+            pending += len(lead["actions"])
+        detail = (
+            f"{added} new finding{'s' if added != 1 else ''}, "
+            f"{pending} new pending action{'s' if pending != 1 else ''}"
+        )
         return detail + "\n" + finish(db, cfg, run, state, detail)
     except ERRORS as exc:
         finish(db, cfg, run, "failed", f"{type(exc).__name__} {str(exc)[:300]}")
@@ -205,7 +211,11 @@ def daemon(db, cfg, stop):
                     (time.time(),),
                 )
                 state = db.execute("SELECT next_run FROM scheduler").fetchone()
-                if time.time() >= state[0] and not (worker and worker.is_alive()):
+                if (
+                    time.time() >= state[0]
+                    and not (worker and worker.is_alive())
+                    and has_sources(db, cfg)
+                ):
                     _, worker = background_cycle(db, cfg, stop, scheduled=True)
             except Paused:
                 pass

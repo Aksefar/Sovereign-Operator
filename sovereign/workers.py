@@ -1,10 +1,10 @@
 """Specialists return data only. No shell, generated code or model-selected URLs."""
 
 import json
-from hashlib import sha256
 from urllib.parse import urlsplit
 from urllib.request import build_opener
 
+from .inputs import clean, identity, validate
 from .policy import autopilot
 from .providers import NoRedirect
 
@@ -16,15 +16,6 @@ def read_json(response, limit):
     if len(data) > limit:
         raise ValueError("Response exceeds size limit")
     return json.loads(data)
-
-
-def clean(text, limit):
-    if not isinstance(text, str) or not text.strip() or len(text) > limit:
-        raise ValueError(f"Expected nonempty text up to {limit} characters")
-    result = " ".join("".join(c if c.isprintable() else " " for c in text).split())
-    if not result:
-        raise ValueError("Text contains no printable content")
-    return result
 
 
 @autopilot
@@ -41,38 +32,21 @@ def board_jobs(cfg):
             kind="income",
             title=title,
             evidence=f"Unverified Greenhouse listing on {cfg.board} — {url}",
-            project="csv" if "data" in title.lower() else "text",
-            step="Verify employer, eligibility, requirements and posting date. Compare one proof artifact to the role. No wage estimate.",
-            payoff=0,
-            chance=0,
-            points=1,
-            minutes=30,
+            project="text",
+            step=url,
+            actions=["shortlist"],
             board_id=f"{cfg.board}/{job['id']}",
         )
 
 
-def validate(lead):
-    for k, n in [("title", 240), ("evidence", 1200), ("step", 500)]:
-        lead[k] = clean(lead[k], n)
-    if lead["kind"] not in ("income", "portfolio") or lead["project"] not in (
-        "csv",
-        "text",
-    ):
-        raise ValueError("Unknown opportunity kind or project")
-    for k, lo, hi in [
-        ("payoff", 0, 1000000),
-        ("chance", 0, 1),
-        ("minutes", 1, 100000),
-        ("points", 0, 5),
-    ]:
-        if type(lead[k]) not in (int, float) or not lo <= lead[k] <= hi:
-            raise ValueError(f"Invalid {k}")
-    return lead
-
-
 def score(cfg, lead):
+    if "minutes" not in lead or not ("payoff" in lead or "points" in lead):
+        return None
     return (
-        (lead["payoff"] * lead["chance"] + cfg.point_value * lead["points"])
+        (
+            lead.get("payoff", 0) * lead.get("chance", 0)
+            + cfg.point_value * lead.get("points", 0)
+        )
         * 60
         / lead["minutes"]
     )
@@ -90,10 +64,15 @@ def hunt(cfg, db):
     for lead in leads:
         if "board_id" in lead:
             raise ValueError("board_id is reserved")
-    if cfg.board:
+    if cfg.board and cfg.goals:
         leads.extend(board_jobs(cfg))
     candidates = {}
     eligible = set()
+    for row in db.execute("SELECT * FROM inputs ORDER BY created"):
+        key = row["key"]
+        eligible.add(key)
+        if not db.execute("SELECT 1 FROM findings WHERE key=?", (key,)).fetchone():
+            candidates[key] = (key, row["goal"], validate(json.loads(row["lead"])))
     for lead in leads:
         validate(lead)
         title = lead["title"].casefold()
@@ -102,14 +81,15 @@ def hunt(cfg, db):
                 k.casefold() in title for k in goal["keywords"]
             ):
                 continue
-            identity = json.dumps(lead, sort_keys=True)
-            key = sha256(json.dumps([goal["name"], identity]).encode()).hexdigest()[:24]
+            key = identity(goal["name"], lead)
             eligible.add(key)
             if not db.execute("SELECT 1 FROM findings WHERE key=?", (key,)).fetchone():
                 candidates[key] = (key, goal["name"], lead)
             break
     return eligible, sorted(
-        candidates.values(), key=lambda x: score(cfg, x[2]), reverse=True
+        candidates.values(),
+        key=lambda x: -1 if (rate := score(cfg, x[2])) is None else rate,
+        reverse=True,
     )[: cfg.max_new_per_cycle]
 
 
@@ -117,7 +97,18 @@ def facts(lead):
     # Never forward arbitrary extra fields from a private lead file.
     return {
         k: lead[k]
-        for k in ("title", "kind", "evidence", "minutes", "payoff", "chance", "points")
+        for k in (
+            "goal",
+            "title",
+            "kind",
+            "evidence",
+            "step",
+            "minutes",
+            "payoff",
+            "chance",
+            "points",
+        )
+        if k in lead
     }
 
 
@@ -133,19 +124,12 @@ def assess_match(lead, ask):
 
 @autopilot
 def analyze(lead, ask, match):
-    if "board_id" in lead:
-        note = "Title matched. Compensation and job fit are unknown. Check requirements directly."
-    elif lead["kind"] == "portfolio":
-        note = (
-            f"Portfolio value {lead['points']}/5. Keep the scope small enough to record "
-            f"inputs, tests and measured results in {lead['minutes']} minutes."
-        )
-    else:
+    note = lead["title"] + " — " + lead["step"]
+    if "payoff" in lead:
         expected = lead["payoff"] * lead["chance"]
-        note = (
-            f"Estimated gross ${expected:.2f} (${expected * 60 / lead['minutes']:.2f}/h) "
-            f"plus {lead['points']}/5 portfolio points. Verify demand and subtract costs first."
-        )
+        note += f" · Estimated gross ${expected:.2f}"
+    if "points" in lead:
+        note += f" · Portfolio value {lead['points']}/5"
     extra = ask(
         "research",
         "Critique feasibility, ROI assumptions and missing evidence in two sentences.",
@@ -170,17 +154,4 @@ def draft(lead, ask):
     result = ask("drafting", instruction, facts(lead), depth=1)
     if result:
         return "Unverified draft — " + result
-    if portfolio:
-        return (
-            f"{lead['title']} — Describe the input, test assertions, measured runtime and limitations. "
-            "Attach the reproducible script and results after checking them."
-        )
-    if "board_id" in lead:
-        return (
-            f"I'm interested in the {lead['title']} role. Would a small reproducible Python "
-            "example help demonstrate fit for your team's priorities?"
-        )
-    return (
-        f"Could we discuss a small pilot for this idea — {lead['title']}? "
-        "I can outline the scope, acceptance criteria and data permissions before we agree on terms."
-    )
+    return lead["step"]

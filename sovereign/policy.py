@@ -33,6 +33,7 @@ POLICY = {
     "spend": Tier.HUMAN,
     "order": Tier.HUMAN,
     "production": Tier.HUMAN,
+    "external_write": Tier.HUMAN,
     "account": Tier.HUMAN,
 }
 
@@ -49,22 +50,10 @@ def autopilot(func):
 
 def enqueue(db, key, lead, note, draft):
     title = lead["title"]
-    manual = (
-        ("publish", "Manually publish a reviewed case study")
-        if lead["kind"] == "portfolio"
-        else (
-            "message",
-            "Manually contact a verified recipient via a permitted channel",
-        )
-    )
-    for tool, proposal in [
-        ("shortlist", f"Add to private shortlist — {title}"),
-        (
-            "stage",
-            f"Stage this draft in the private SQLite workspace — {title}\n{draft}",
-        ),
-        (manual[0], f"{manual[1]} — {title}\n{draft}"),
-    ]:
+    for tool in lead["actions"]:
+        proposal = f"{tool.replace('_', ' ').capitalize()} · {title}\n{lead['step']}"
+        if tool == "stage" and draft != lead["step"]:
+            proposal += "\n" + draft
         tier = POLICY[tool]
         human = tier == Tier.HUMAN
         action_id = sha256(f"{key}/{tool}".encode()).hexdigest()[:20]

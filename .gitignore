@@ -27,3 +27,12 @@ build/
 .pytest_cache/
 playwright-report/
 test-results/
+
+# Local credentials and desktop diagnostics
+*.pem
+*.p12
+*.key
+secrets/
+*.dmp
+core
+core.[0-9]*

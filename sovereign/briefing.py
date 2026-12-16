@@ -9,33 +9,30 @@ from .workers import score
 def brief(db, cfg):
     """Refresh the snapshot in the caller's write transaction."""
     ranked = priorities(db, cfg)
-    lines = [
-        "What To Do Next",
-        "Estimates only. Verify legality, consent, source and eligibility first. "
-        "Discard anything unverifiable. No automatic external actions.",
-    ]
+    if not ranked:
+        db.execute("DELETE FROM brief")
+        return ""
+    lines = ["What To Do Next"]
     for index, (rate, row, item) in enumerate(ranked, 1):
-        next_step = (
-            "Shortlisted"
-            if row["picked"]
-            else f"Review shortlist action {row['action_id']}"
-        )
+        context = []
+        if "minutes" in item:
+            context.append(f"{item['minutes']:g} min")
+        if rate is not None:
+            context.append(f"{rate:.1f} weighted units/hour")
+        if row["picked"]:
+            context.append("Shortlisted")
         if row["staged"]:
-            next_step += " · Draft staged privately"
+            context.append("Draft staged privately")
+        context.append(f"Review {row['tool']} · {row['action_id']}")
         lines.extend(
             [
                 "",
                 f"{index}. {item['title']}  ·  {row['goal']}",
-                f"   {item['minutes']} min  ·  {rate:.1f} weighted units/hour  ·  {next_step}",
-                "   " + item["step"],
+                "   " + " · ".join(context),
                 "   " + row["note"],
                 "   Evidence — " + item["evidence"],
                 "   Local proof — " + row["proof"],
             ]
-        )
-    if not ranked:
-        lines.append(
-            "No active candidates. Check your goals and sources or run a discovery cycle."
         )
     body = "\n".join(lines)
     db.execute("INSERT OR REPLACE INTO brief VALUES(1,?,?)", (time.time(), body))
@@ -47,20 +44,21 @@ def directive(lead, note, ask):
     return ask(
         "reasoning",
         "Recommend a concrete local verification step before any commitment. One sentence.",
-        dict(title=lead["title"], minutes=lead["minutes"], analysis=note[:1800]),
+        dict(title=lead["title"], analysis=note[:1800]),
         depth=4,
     )
 
 
 def priorities(db, cfg):
-    rows = db.execute("""SELECT f.*, a.action_id, a.state, s.finding AS picked, d.finding AS staged
+    rows = db.execute("""SELECT f.*, a.action_id,a.tool, s.finding AS picked, d.finding AS staged
         FROM findings f JOIN eligible ON eligible.key=f.key JOIN goals g ON f.goal=g.name
-        JOIN actions a ON f.key=a.finding AND a.tool='shortlist'
+        JOIN actions a ON a.rowid=(SELECT min(rowid) FROM actions WHERE finding=f.key AND state='pending')
         LEFT JOIN shortlist s ON f.key=s.finding LEFT JOIN staged d ON f.key=d.finding
-        WHERE g.active AND a.state!='rejected' ORDER BY f.created DESC""")
+        WHERE g.active AND NOT EXISTS(SELECT 1 FROM actions WHERE finding=f.key AND tool='shortlist' AND state='rejected')
+        ORDER BY f.created DESC""")
     ranked = []
     for r in rows:
         lead = json.loads(r["lead"])
         ranked.append((score(cfg, lead), r, lead))
-    ranked.sort(key=lambda x: x[0], reverse=True)
+    ranked.sort(key=lambda x: -1 if x[0] is None else x[0], reverse=True)
     return ranked[:10]

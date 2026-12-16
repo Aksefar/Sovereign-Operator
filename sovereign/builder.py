@@ -1,5 +1,6 @@
-"""Run only repository-owned, input-free examples in a disposable directory."""
+"""Run only repository-owned, scripts on submitted evidence in a disposable directory."""
 
+import csv
 import json
 import os
 import subprocess
@@ -13,7 +14,8 @@ FILES = {"csv": "csv_audit.py", "text": "text_counts.py"}
 
 
 @autopilot
-def build(cfg, key, project):
+def build(cfg, key, lead):
+    project = lead["project"]
     name = FILES[project]
     parent = cfg.home / "proof"
     parent.mkdir(exist_ok=True)
@@ -27,6 +29,15 @@ def build(cfg, key, project):
         (folder / name).write_bytes(
             (Path(__file__).parent / "templates" / name).read_bytes()
         )
+        if project == "csv":
+            with (folder / "input.csv").open(
+                "w", encoding="utf-8", newline=""
+            ) as stream:
+                writer = csv.writer(stream)
+                writer.writerow(["key", "title", "evidence", "step"])
+                writer.writerow([key, lead["title"], lead["evidence"], lead["step"]])
+        else:
+            (folder / "input.txt").write_text(lead["evidence"], encoding="utf-8")
         proc = subprocess.run(
             [sys.executable, "-I", "-S", "-B", name],
             cwd=folder,
@@ -54,7 +65,7 @@ def review_proof(cfg, proof, project, ask):
     )
     return ask(
         "coding",
-        "Suggest one missing edge-case test for this Python demo. Return prose only.",
+        "Suggest one missing edge-case test for this Python evidence check. Return prose only.",
         dict(
             project=FILES[project],
             tests=results["tests"],

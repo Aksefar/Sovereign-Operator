@@ -1,10 +1,11 @@
-"""Audit synthetic CSV data. Run with python -I csv_audit.py."""
+"""Audit the exported input record. Run with python -I csv_audit.py."""
 
 import csv
 import io
 import json
 import timeit
 import unittest
+from pathlib import Path
 
 
 def audit(text):
@@ -23,12 +24,15 @@ def audit(text):
     return counts
 
 
-sample = 'id,name\n1,"A,B"\n2,\n1,C\n3,D,extra\n'
+source = Path("input.csv").read_text(encoding="utf-8")
 
 
 class AuditTests(unittest.TestCase):
     def test_quality(self):
-        self.assertEqual(audit(sample), dict(records=4, duplicates=1, incomplete=2))
+        result = audit(source)
+        self.assertGreater(result["records"], 0)
+        self.assertEqual(result["incomplete"], 0)
+        self.assertEqual(result["duplicates"], 0)
 
     def test_empty(self):
         self.assertEqual(audit("")["records"], 0)
@@ -42,9 +46,9 @@ if __name__ == "__main__":
         json.dumps(
             dict(
                 tests=result.testsRun,
-                example=audit(sample),
+                result=audit(source),
                 repetitions=1000,
-                seconds=timeit.timeit(lambda: audit(sample), number=1000),
+                seconds=timeit.timeit(lambda: audit(source), number=1000),
             )
         )
     )

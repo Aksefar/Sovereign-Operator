@@ -8,8 +8,10 @@ from contextlib import closing
 
 from .briefing import brief
 from .config import effective, load, load_environment
+from .inputs import ACTIONS, ESTIMATES, submit
 from .policy import decide, queue
-from .registry import PROVIDERS, TASKS, TIERS, add, sync, toggle
+from .providers import check_model
+from .registry import PROVIDERS, TASKS, TIERS, add, limits, sync, toggle
 from .router import events, preview, roster
 from .store import connect, status, write
 from .supervisor import ERRORS, cycle, daemon
@@ -58,7 +60,7 @@ def main():
     for name in ("approve", "reject"):
         commands.add_parser(name).add_argument("ids", nargs="+")
     commands.add_parser("init", help="Initialize the workspace without running a cycle")
-    for mode in ("start", "web"):
+    for mode in ("start", "web", "desktop"):
         commands.add_parser(mode).add_argument(
             "--port", type=int, default=os.getenv("SO_PORT", "8765")
         )
@@ -69,6 +71,7 @@ def main():
     model.add_argument("--provider", choices=PROVIDERS, required=True)
     model.add_argument("--model-name", required=True)
     model.add_argument("--base-url", default="")
+    model.add_argument("--provider-label", default="")
     model.add_argument("--api-key-env", default="")
     model.add_argument("--capability-tier", "--tier", choices=TIERS, default="balanced")
     model.add_argument("--strengths", default="", help="Comma-separated task types")
@@ -78,6 +81,19 @@ def main():
     model.add_argument(
         "--enabled", action="store_true", help="Authorize inference and token use"
     )
+    reader = commands.add_parser("test-model", help="Check the provider model catalog")
+    reader.add_argument("id")
+    edit = commands.add_parser("edit-limits")
+    edit.add_argument("id")
+    edit.add_argument("--daily-token-limit", type=int, required=True)
+    edit.add_argument("--rpm-limit", type=int, required=True)
+    task = commands.add_parser("add-task")
+    for field in ("goal", "title", "step", "evidence"):
+        task.add_argument("--" + field, required=True)
+    task.add_argument("--kind", choices=("income", "portfolio"), required=True)
+    task.add_argument("--action", choices=ACTIONS, required=True)
+    for field in ESTIMATES:
+        task.add_argument("--" + field, type=float)
     switch = commands.add_parser("toggle-model")
     switch.add_argument("id")
     switch.add_argument(
@@ -93,13 +109,14 @@ def main():
     args = parser.parse_args()
     cfg = load(args.config, args.home)
     stop = threading.Event()
-    if args.cmd in ("start", "web", "daemon", "run-once"):
+    if args.cmd in ("desktop", "start", "web", "daemon", "run-once"):
         for sig in (signal.SIGINT, signal.SIGTERM):
             signal.signal(sig, lambda *_: stop.set())
     with closing(connect(cfg)) as db:
-        if args.cmd not in ("start", "daemon", "web"):
+        if args.cmd not in ("desktop", "start", "daemon", "web"):
             cfg = effective(db, cfg)
         if args.cmd in (
+            "desktop",
             "init",
             "start",
             "web",
@@ -108,6 +125,8 @@ def main():
             "add-model",
             "toggle-model",
             "test-routing",
+            "edit-limits",
+            "test-model",
         ):
             sync(db, cfg)
         match args.cmd:
@@ -125,6 +144,26 @@ def main():
                     s.strip() for s in args.strengths.split(",") if s.strip()
                 ]
                 print("Registered", add(db, spec))
+            case "edit-limits":
+                limits(db, args.id, args.daily_token_limit, args.rpm_limit)
+                print("Updated", args.id)
+            case "test-model":
+                if not check_model(db, cfg, args.id):
+                    raise ValueError(
+                        "Endpoint reached. Model missing from returned catalog"
+                    )
+                print("Available in provider catalog", args.id)
+            case "add-task":
+                print(
+                    submit(
+                        db,
+                        **{
+                            k: v
+                            for k, v in vars(args).items()
+                            if k not in ("config", "home", "cmd")
+                        },
+                    )
+                )
             case "toggle-model":
                 print(
                     "Enabled" if toggle(db, args.id, args.enabled) else "Disabled",
@@ -160,6 +199,12 @@ def main():
                 daemon(db, cfg, stop)
             case "init":
                 print("SQLite initialized. No credentials required for offline mode.")
+            case "desktop":
+                if not 1 <= args.port <= 65535:
+                    raise ValueError("Invalid port")
+                from .desktop import launch
+
+                launch(cfg, args.port, stop)
             case "web" | "start":
                 serve(cfg, args.port, args.cmd == "start", stop)
 

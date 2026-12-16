@@ -1180,3 +1180,126 @@ pre {
     padding-inline: 10px;
   }
 }
+textarea {
+  min-width: 0;
+  width: 100%;
+  resize: vertical;
+  color: inherit;
+  font: inherit;
+  border-radius: 7px;
+  padding: 9px 10px;
+  border: 1px solid #2f3641;
+  background: #101419;
+}
+textarea:focus-visible {
+  outline: 2px solid var(--accent);
+}
+dialog .panel-head {
+  z-index: 1;
+}
+dialog form button {
+  margin-top: 0;
+}
+form.pad > button {
+  margin-top: 18px;
+}
+dialog fieldset {
+  border: 0;
+  margin-inline: 0;
+  padding: 0;
+}
+dialog legend {
+  font-size: 13px;
+  margin-bottom: 8px;
+  color: var(--sub);
+}
+dialog .inline {
+  align-items: center;
+  gap: 7px;
+}
+dialog .lookup {
+  display: flex;
+  align-items: end;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+.lookup label {
+  min-width: 0;
+  flex: 1 1 200px;
+}
+.lookup label input {
+  min-width: 0;
+}
+#lookup-status {
+  display: block;
+  margin-top: 8px;
+}
+#login {
+  padding: 12px;
+  background: var(--soft);
+  border-radius: 8px;
+  font-size: 13px;
+}
+#login button {
+  margin: 8px 10px 0 0;
+}
+.problem {
+  padding: 0 22px 18px;
+  color: #ff828c;
+}
+dialog .fields {
+  gap: 14px;
+}
+dialog details .fields {
+  margin-top: 12px;
+}
+.action h3 {
+  white-space: pre-line;
+}
+.grid > .empty {
+  grid-column: 1/-1;
+}
+.model-summary .panel-head button {
+  padding: 7px 10px;
+  font-size: 12px;
+}
+.model-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 210px), 1fr));
+}
+.model-mini,
+.local-mode {
+  padding: 18px 20px;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.local-mode {
+  display: flex;
+  align-items: center;
+  gap: 13px;
+}
+.local-mode p,
+.model-mini small {
+  margin-top: 5px;
+  display: block;
+  font-size: 12px;
+}
+.model-mini:hover {
+  background: var(--soft);
+}
+.model-mini progress {
+  margin-top: 12px;
+}
+@media (max-width: 1050px) and (min-width: 721px) {
+  .columns .stack .model-summary {
+    grid-column: 1/-1;
+  }
+  .columns .stack .activity {
+    grid-column: 1/-1;
+  }
+}
+@media (max-width: 480px) {
+  .model-summary .panel-head .link {
+    display: none;
+  }
+}

@@ -13,7 +13,7 @@ from sovereign.registry import add, normalize, sync, toggle
 from sovereign.router import classify, events, infer, preview, reserve, roster, settle
 from sovereign.store import connect, usage
 from sovereign.supervisor import claim, cycle
-from tests.demo import drill, endpoints, model
+from tests.http_fixtures import drill, endpoints, model
 from tests.test_operator import ROOT, Workspace
 
 
@@ -46,6 +46,7 @@ class Scenarios(TestCase):
         self.assertEqual(decisions[5]["tokens_used"], 25)
         models = {m["id"]: m for m in report["models"]}
         self.assertEqual(models["capped"]["status"], "exhausted")
+        self.assertEqual(models["capped"]["remaining"], 0)
         self.assertEqual(models["limited"]["status"], "cooling_down")
         self.assertGreater(
             models["limited"]["cooldown_until"], decisions[4]["created"] + 90
@@ -200,8 +201,9 @@ class Routing(Workspace):
         with closing(connect(self.cfg)) as other:
             claim(other, self.cfg, False)
             self.assertEqual(events(other)[0]["outcome"], "interrupted")
-            self.assertEqual(roster(other)[0]["tokens_used"], 800)
-            self.assertEqual(usage(other, time.time())["tokens"], 800)
+            self.assertEqual(roster(other)[0]["budget_debit"], 800)
+            self.assertIsNone(roster(other)[0]["tokens_used"])
+            self.assertEqual(usage(other, time.time())["budget_debit"], 800)
 
     def test_quota_and_timeout_chain(self):
         add(self.db, model(self.url, "dead", priority=3))
@@ -265,8 +267,7 @@ class Routing(Workspace):
         path = self.cfg.models_file
         path.write_bytes((ROOT / "models.example.yaml").read_bytes())
         sync(self.db, self.cfg)
-        self.assertEqual(len(roster(self.db)), 4)
-        self.assertTrue(all(m["status"] == "disabled" for m in roster(self.db)))
+        self.assertEqual(roster(self.db), [])
         path.write_text(f"""models:
   - id: from-file
     provider: ollama

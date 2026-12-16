@@ -14,11 +14,14 @@ from sovereign.policy import POLICY, Tier, decide, queue
 from sovereign.store import connect, status
 from sovereign.supervisor import Paused, claim, cycle
 from sovereign.workers import hunt, validate
+from tests.fixtures import inputs
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
 class Workspace(unittest.TestCase):
+    populated = True
+
     def setUp(self):
         env = patch.dict(
             os.environ,
@@ -31,7 +34,9 @@ class Workspace(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         os.environ["SO_ENV_FILE"] = str(Path(tmp.name) / ".env")
         os.environ["SO_MODELS"] = str(Path(tmp.name) / "models.yaml")
-        self.cfg = load(ROOT / "config.toml", tmp.name)
+        if self.populated:
+            os.environ["SO_CONFIG"] = inputs(ROOT, tmp.name)
+        self.cfg = load(home=tmp.name)
         self.db = connect(self.cfg)
         self.addCleanup(self.db.close)
 
@@ -99,7 +104,7 @@ class Recovery(Workspace):
 
     def test_caps_and_inactive_goals(self):
         cfg = replace(self.cfg, max_new_per_cycle=1, max_cycles_per_day=2)
-        self.assertIn("1 new findings", cycle(self.db, cfg))
+        self.assertIn("1 new finding", cycle(self.db, cfg))
         no_portfolio = replace(cfg, goals=cfg.goals[:1])
         self.assertNotIn("text frequency", cycle(self.db, no_portfolio))
         with self.assertRaisesRegex(Paused, "Daily"):
@@ -203,7 +208,15 @@ class Approval(Workspace):
             decide(self.db, self.cfg, [aid], True)
 
     def test_human_approval_is_non_executable(self):
-        for tool in ("message", "publish", "spend", "order", "production", "account"):
+        for tool in (
+            "message",
+            "publish",
+            "spend",
+            "order",
+            "production",
+            "account",
+            "external_write",
+        ):
             self.assertEqual(POLICY[tool], Tier.HUMAN)
         with (
             patch("socket.create_connection", side_effect=AssertionError),

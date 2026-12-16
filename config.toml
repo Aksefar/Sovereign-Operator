@@ -8,20 +8,12 @@ output_tokens = 256
 timeout = 45
 provider = "offline"
 endpoint = "http://127.0.0.1:11434"
-fast_model = "qwen2.5:3b"
-heavy_model = "qwen2.5:7b"
+fast_model = ""
+heavy_model = ""
 leads = "opportunities.json"
 # Optional public Greenhouse board token, e.g. the board slug in a careers URL.
 board = ""
 # Subjective dollar-equivalent weight per point of portfolio value.
 point_value = 15
 
-[[goals]]
-name = "Earn from data services"
-kind = "income"
-keywords = ["csv", "data", "analytics", "python"]
-
-[[goals]]
-name = "Build reproducible portfolio evidence"
-kind = "portfolio"
-keywords = ["text", "python", "benchmark"]
+goals = []

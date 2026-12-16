@@ -57,6 +57,8 @@ class Inference(Workspace):
             self.cfg,
             endpoint="http://" + self.host,
             provider="ollama",
+            fast_model="fast",
+            heavy_model="heavy",
             max_new_per_cycle=1,
         )
 
@@ -98,7 +100,9 @@ class Inference(Workspace):
         self.assertFalse(self.requests)
         cycle(self.db, replace(self.cfg, max_calls_per_day=1))
         self.assertEqual(len(self.requests), 1)
-        self.assertGreater(status(self.db)["usage"]["tokens"], self.cfg.output_tokens)
+        self.assertGreater(
+            status(self.db)["usage"]["budget_debit"], self.cfg.output_tokens
+        )
         cycle(self.db, replace(self.cfg, max_calls_per_day=1))
         cycle(self.db, self.cfg)
         self.assertEqual(len(self.requests), 1)
@@ -109,7 +113,7 @@ class Inference(Workspace):
         self.assertIn("What To Do Next", result)
         self.assertEqual(status(self.db)["usage"]["calls"], 2)
         self.assertGreater(
-            status(self.db)["usage"]["tokens"], 2 * self.cfg.output_tokens
+            status(self.db)["usage"]["budget_debit"], 2 * self.cfg.output_tokens
         )
         self.assertEqual(
             self.one(
@@ -138,7 +142,7 @@ class Listings(Workspace):
             reply.read.return_value = json.dumps(
                 {"jobs": [job, job, job | {"id": 456, "title": "Receptionist"}]}
             ).encode()
-            self.assertIn("1 new findings", cycle(self.db, cfg))
+            self.assertIn("1 new finding", cycle(self.db, cfg))
             request.assert_called_once_with(
                 "https://boards-api.greenhouse.io/v1/boards/example/jobs",
                 timeout=cfg.timeout,
@@ -155,7 +159,7 @@ class Listings(Workspace):
         cycle(self.db, cfg)
         old_id = self.ids("stage")[0]
         path.write_text("[]")
-        self.assertIn("No active candidates", cycle(self.db, cfg))
+        self.assertNotIn("What To Do Next", cycle(self.db, cfg))
         self.assertEqual(list(queue(self.db)), [])
         self.assertEqual(status(self.db)["pending"], 0)
         with self.assertRaisesRegex(ValueError, "inactive"):
@@ -165,17 +169,7 @@ class Listings(Workspace):
         self.assertIn(old_id, self.ids("stage"))
 
 
-class Dashboard(Workspace):
-    def setUp(self):
-        super().setUp()
-        path = self.cfg.home / "local.json"
-        item = json.loads(self.cfg.leads.read_text())[0]
-        item["title"] = "Data <script>alert(1)</script>"
-        path.write_text(json.dumps([item]))
-        self.cfg = replace(self.cfg, leads=path)
-        cycle(self.db, self.cfg)
-        self.host = self.enterContext(serving(server(self.cfg, 0)))
-
+class WebClient(Workspace):
     def request(self, path="/", body=None, **headers):
         conn = http.client.HTTPConnection(self.host, timeout=5)
         try:
@@ -196,6 +190,18 @@ class Dashboard(Workspace):
     def post(self, path, **data):
         token = re.search('name="token" content="([^"]+)"', self.request()[1])[1]
         return self.request(path, urlencode({"token": token, **data}))
+
+
+class Dashboard(WebClient):
+    def setUp(self):
+        super().setUp()
+        path = self.cfg.home / "local.json"
+        item = json.loads(self.cfg.leads.read_text())[0]
+        item["title"] = "Data <script>alert(1)</script>"
+        path.write_text(json.dumps([item]))
+        self.cfg = replace(self.cfg, leads=path)
+        cycle(self.db, self.cfg)
+        self.host = self.enterContext(serving(server(self.cfg, 0)))
 
     def test_settings_validate_and_hide_secrets(self):
         path = self.cfg.home / ".env"
@@ -243,7 +249,7 @@ class Dashboard(Workspace):
         self.assertEqual(self.get_json("/api/tasks")[0]["state"], "completed")
         trace = self.get_json("/api/sessions/1")
         self.assertEqual(sum(r["agent"] == "Operator" for r in trace), 3)
-        self.assertEqual(sum(r.get("outcome") == "template" for r in trace), 5)
+        self.assertEqual(sum(r.get("outcome") == "skipped" for r in trace), 5)
         self.assertTrue(all(r["run"] == 1 for r in trace))
 
     def test_old_findings_and_crashed_worker_still_render(self):
@@ -351,9 +357,7 @@ class Dashboard(Workspace):
         )
         self.assertEqual(self.request("/decide", reject)[0], 303)
         self.assertIn("rejected", [r["state"] for r in self.get_json("/api/approvals")])
-        self.assertIn(
-            "No active candidates", self.get_json("/api/state")["brief"]["body"]
-        )
+        self.assertIsNone(self.get_json("/api/state")["brief"])
 
 
 class CLI(Workspace):

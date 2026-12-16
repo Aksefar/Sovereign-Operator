@@ -25,8 +25,12 @@ def main():
             "install",
             "--disable-pip-version-check",
             "-r",
-            "requirements.txt",
+            "requirements-desktop.txt",
         ],
+        check=True,
+    )
+    subprocess.run(
+        [python, "-c", "from PySide6.QtWebEngineWidgets import QWebEngineView"],
         check=True,
     )
     for src, dst in ((".env.example", ".env"), ("models.example.yaml", "models.yaml")):
@@ -44,5 +48,5 @@ if __name__ == "__main__":
         main()
     except (OSError, subprocess.CalledProcessError) as error:
         sys.exit(
-            f"Setup failed. Check Python 3.11+, venv, SQLite and network access. {error}"
+            f"Setup failed. Check Python 3.11+, venv, SQLite, Qt system libraries and network access. {error}"
         )

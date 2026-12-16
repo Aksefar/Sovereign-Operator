@@ -3,8 +3,11 @@
 import json
 import os
 import re
+import secrets
+from hashlib import sha256
 from urllib.parse import urlsplit
 
+from .config import env_path
 from .store import write
 
 PROVIDERS = {
@@ -19,6 +22,7 @@ TASKS = ("classification", "research", "coding", "reasoning", "drafting")
 LOCAL = ("localhost", "127.0.0.1", "::1")
 DEFAULTS = dict(
     base_url="",
+    provider_label="",
     api_key_env="",
     capability_tier="balanced",
     strengths=[],
@@ -37,12 +41,21 @@ def normalize(spec, *, web=False):
             "Invalid model fields. Supply an environment variable name for credentials."
         )
     m = DEFAULTS | spec
-    for name in ("id", "model_name", "provider", "base_url", "api_key_env"):
+    for name in (
+        "id",
+        "model_name",
+        "provider",
+        "provider_label",
+        "base_url",
+        "api_key_env",
+    ):
         if not isinstance(m.get(name), str) or not m[name].isprintable():
             raise ValueError(f"Invalid {name}")
     if (
         not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}", m["id"])
         or not m["model_name"].strip()
+        or len(m["model_name"]) > 256
+        or len(m["provider_label"]) > 80
     ):
         raise ValueError("Invalid model ID or name")
     provider = m["provider"]
@@ -98,6 +111,12 @@ def from_file(cfg):
             raw = f.read(262145)
     except FileNotFoundError:
         return None
+    # Ignore only the byte-identical disabled catalog shipped by the web release.
+    if (
+        sha256(raw.replace(b"\r\n", b"\n")).hexdigest()
+        == "d1630a6ce12cbeb3fd8e7ea4841b72cbde3119c6d7d06a459944b7fce0c6a489"
+    ):
+        return []
     if len(raw) > 262144:
         raise ValueError("Registry exceeds 256 KiB")
     try:
@@ -136,6 +155,7 @@ def legacy(cfg):
             )
         )
         for tier, name in [("fast", cfg.fast_model), ("frontier", cfg.heavy_model)]
+        if name
     ]
 
 
@@ -164,12 +184,56 @@ def sync(db, cfg):
             )
 
 
-def add(db, spec, *, web=False):
+def store_key(m, secret):
+    """Pin a unique key to this exact URL. No credential values go into SQLite."""
+    from dotenv import set_key
+
+    if (
+        not secret.isascii()
+        or not secret.isprintable()
+        or len(secret) > 4096
+        or not secret.strip()
+    ):
+        raise ValueError("Invalid credential")
+    path = env_path()
+    if path.is_symlink():
+        raise ValueError("Refusing to edit a symlink")
+    path.touch(mode=0o600, exist_ok=True)
+    name = "SO_PRIVATE_" + secrets.token_hex(12).upper() + "_API_KEY"
+    for key, value in ((name + "_BASE_URL", m["base_url"]), (name, secret)):
+        set_key(str(path), key, value, quote_mode="always")
+        os.environ[key] = value
+    m["api_key_env"] = name
+
+
+def limits(db, model_id, daily_token_limit, rpm_limit):
+    with write(db):
+        row = db.execute("SELECT spec FROM models WHERE id=?", (model_id,)).fetchone()
+        if not row:
+            raise ValueError("Unknown model ID")
+        normalize(
+            dict(
+                json.loads(row[0]),
+                daily_token_limit=daily_token_limit,
+                rpm_limit=rpm_limit,
+            )
+        )
+        db.execute(
+            "INSERT OR REPLACE INTO model_limits VALUES(?,?,?)",
+            (model_id, daily_token_limit, rpm_limit),
+        )
+
+
+def add(db, spec, *, web=False, secret=None):
+    if secret and spec.get("api_key_env"):
+        raise ValueError("Use one credential source")
     m = normalize(spec, web=web)
     with write(db):
         db.execute("DELETE FROM models WHERE source='legacy'")
         if db.execute("SELECT 1 FROM models WHERE id=?", (m["id"],)).fetchone():
             raise ValueError("Model ID already exists")
+        if secret:
+            store_key(m, secret)
         db.execute(
             "INSERT INTO models VALUES(?,?,?,?)",
             (m["id"], "managed", json.dumps(m), m["enabled"]),
