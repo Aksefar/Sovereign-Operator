@@ -1,0 +1,151 @@
+"""One durable scheduler shared by daemon and manual cycles."""
+
+import http.client
+import json
+import sqlite3
+import subprocess
+import sys
+import time
+
+from .briefing import brief
+from .builder import build
+from .policy import enqueue
+from .store import day, sync_sources, usage, write
+from .workers import analyze, draft, hunt
+
+LEASE = 300
+ERRORS = (
+    ValueError,
+    KeyError,
+    TypeError,
+    IndexError,
+    OSError,
+    RuntimeError,
+    sqlite3.Error,
+    subprocess.SubprocessError,
+    http.client.HTTPException,
+)
+
+
+class Paused(RuntimeError):
+    """The schedule, lease or daily guard prevented a cycle."""
+
+
+def claim(db, cfg, scheduled):
+    with write(db):
+        now = time.time()
+        state = db.execute("SELECT * FROM scheduler").fetchone()
+        if db.execute("SELECT 1 FROM runs WHERE status='running'").fetchone():
+            if now - (state["heartbeat"] or 0) < LEASE:
+                raise Paused("Another cycle is running")
+            db.execute(
+                "UPDATE runs SET status='interrupted',ended=? WHERE status='running'",
+                (now,),
+            )
+        if (scheduled or state["failures"]) and now < state["next_run"]:
+            raise Paused("Waiting for schedule or failure backoff")
+        if usage(db, now)["cycles"] >= cfg.max_cycles_per_day:
+            raise Paused("Daily cycle limit reached")
+        db.execute(
+            """INSERT INTO usage(day,cycles) VALUES(?,1)
+             ON CONFLICT(day) DO UPDATE SET cycles=cycles+1""",
+            (day(now),),
+        )
+        run = db.execute(
+            "INSERT INTO runs(started,status) VALUES(?,'running')", (now,)
+        ).lastrowid
+        db.execute("UPDATE scheduler SET heartbeat=?", (now,))
+        return run
+
+
+def touch(db, run):
+    if not db.execute(
+        "SELECT 1 FROM runs WHERE id=? AND status='running'", (run,)
+    ).fetchone():
+        raise Paused("Lost worker lease")
+    db.execute("UPDATE scheduler SET heartbeat=?", (time.time(),))
+
+
+def finish(db, cfg, run, state, detail):
+    with write(db):
+        touch(db, run)
+        now = time.time()
+        failures = (
+            db.execute("SELECT failures FROM scheduler").fetchone()[0] + 1
+            if state == "failed"
+            else 0
+        )
+        delay = min(3600, 5 * 2 ** min(10, failures - 1)) if failures else cfg.interval
+        if state == "interrupted":
+            delay = 0
+        db.execute(
+            "UPDATE scheduler SET next_run=?,failures=?", (now + delay, failures)
+        )
+        db.execute(
+            "UPDATE runs SET status=?,ended=?,detail=? WHERE id=?",
+            (state, now, detail, run),
+        )
+        return brief(db, cfg)
+
+
+def cycle(db, cfg, scheduled=False, stop=None):
+    run = claim(db, cfg, scheduled)
+    added = 0
+    state = "ok"
+    try:
+        # Goal -> matching leads -> analysis -> tested proof -> draft -> decisions.
+        eligible, candidates = hunt(cfg, db)
+        with write(db):
+            touch(db, run)
+            sync_sources(db, cfg, eligible)
+            brief(db, cfg)
+        for key, goal, lead in candidates:
+            if stop and stop.is_set():
+                state = "interrupted"
+                break
+            with write(db):
+                touch(db, run)
+            note = analyze(cfg, db, lead)
+            proof = build(cfg, key, lead["project"])
+            if stop and stop.is_set():
+                state = "interrupted"
+                break
+            with write(db):
+                touch(db, run)
+            pitch = draft(cfg, db, lead)
+            with write(db):
+                touch(db, run)
+                db.execute(
+                    "INSERT INTO findings VALUES(?,?,?,?,?,?,?,?)",
+                    (key, run, goal, json.dumps(lead), note, pitch, proof, time.time()),
+                )
+                enqueue(db, key, lead, note, pitch)
+            added += 1
+        detail = f"{added} new findings, {3 * added} new pending actions"
+        return detail + "\n" + finish(db, cfg, run, state, detail)
+    except ERRORS as exc:
+        finish(db, cfg, run, "failed", f"{type(exc).__name__} {str(exc)[:300]}")
+        raise
+
+
+def daemon(db, cfg, stop):
+    try:
+        while not stop.is_set():
+            try:
+                db.execute(
+                    "UPDATE scheduler SET daemon_seen=?,daemon_state='running'",
+                    (time.time(),),
+                )
+                state = db.execute("SELECT next_run FROM scheduler").fetchone()
+                if time.time() >= state[0]:
+                    result = cycle(db, cfg, True, stop)
+                    print(result.splitlines()[0], flush=True)
+            except Paused:
+                pass
+            except ERRORS as exc:
+                print(f"Cycle error — {exc}", file=sys.stderr, flush=True)
+            stop.wait(5)
+    finally:
+        db.execute(
+            "UPDATE scheduler SET daemon_seen=?,daemon_state='stopped'", (time.time(),)
+        )

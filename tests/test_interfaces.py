@@ -1,0 +1,250 @@
+import http.client
+import json
+import os
+import re
+import signal
+import subprocess
+import sys
+import threading
+import time
+from contextlib import contextmanager
+from dataclasses import replace
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from unittest.mock import patch
+from urllib.parse import urlencode
+
+from sovereign.policy import decide, queue
+from sovereign.store import status
+from sovereign.supervisor import cycle
+from sovereign.web import server
+from tests.test_operator import ROOT, Workspace
+
+
+@contextmanager
+def serving(httpd):
+    with httpd:
+        thread = threading.Thread(target=httpd.serve_forever, args=(0.05,), daemon=True)
+        thread.start()
+        try:
+            yield f"127.0.0.1:{httpd.server_port}"
+        finally:
+            httpd.shutdown()
+            thread.join(3)
+
+
+class Inference(Workspace):
+    def setUp(self):
+        super().setUp()
+        self.requests = []
+
+        class MockChat(BaseHTTPRequestHandler):
+            def do_POST(handler):
+                obj = json.loads(
+                    handler.rfile.read(int(handler.headers["Content-Length"]))
+                )
+                self.requests.append((handler.path, obj))
+                response = {"message": {"content": "Local " + obj["model"]}}
+                if handler.path == "/v1/chat/completions":
+                    response = {"choices": [response]}
+                handler.send_response(200)
+                handler.end_headers()
+                handler.wfile.write(json.dumps(response).encode())
+
+        self.host = self.enterContext(
+            serving(ThreadingHTTPServer(("127.0.0.1", 0), MockChat))
+        )
+        self.cfg = replace(
+            self.cfg,
+            endpoint="http://" + self.host,
+            provider="ollama",
+            max_new_per_cycle=1,
+        )
+
+    def test_both_protocols_and_routing(self):
+        for provider, path in [
+            ("ollama", "/api/chat"),
+            ("openai", "/v1/chat/completions"),
+        ]:
+            self.requests.clear()
+            cycle(self.db, replace(self.cfg, provider=provider))
+            self.assertEqual([p for p, _ in self.requests], [path, path])
+            self.assertEqual(
+                [b["model"] for _, b in self.requests],
+                [self.cfg.heavy_model, self.cfg.fast_model],
+            )
+            for _, payload in self.requests:
+                self.assertFalse(payload["stream"])
+                cap = (
+                    payload["options"]["num_predict"]
+                    if provider == "ollama"
+                    else payload["max_tokens"]
+                )
+                self.assertEqual(cap, self.cfg.output_tokens)
+            note, draft = self.db.execute(
+                "SELECT note,draft FROM findings ORDER BY rowid DESC LIMIT 1"
+            ).fetchone()
+            self.assertIn(self.cfg.heavy_model, note)
+            self.assertIn(self.cfg.fast_model, draft)
+        self.assertEqual(status(self.db)["usage"]["calls"], 4)
+
+    def test_daily_reservations_fallback_and_replay(self):
+        cycle(self.db, replace(self.cfg, max_tokens_per_day=1))
+        self.assertFalse(self.requests)
+        cycle(self.db, replace(self.cfg, max_calls_per_day=1))
+        self.assertEqual(len(self.requests), 1)
+        self.assertGreater(status(self.db)["usage"]["tokens"], self.cfg.output_tokens)
+        cycle(self.db, replace(self.cfg, max_calls_per_day=1))
+        cycle(self.db, self.cfg)
+        self.assertEqual(len(self.requests), 1)
+
+    def test_connection_failure_is_charged(self):
+        with (
+            patch("http.client.HTTPConnection.request", side_effect=TimeoutError),
+            self.assertRaises(TimeoutError),
+        ):
+            cycle(self.db, self.cfg)
+        self.assertEqual(status(self.db)["usage"]["calls"], 1)
+        self.assertEqual(status(self.db)["failures"], 1)
+        self.assertEqual(status(self.db)["pending"], 0)
+
+
+class Listings(Workspace):
+    def test_read_only_board_job_deduplication(self):
+        path = self.cfg.home / "local.json"
+        path.write_text("[]")
+        cfg = replace(self.cfg, board="example", leads=path)
+        with patch("sovereign.workers.build_opener") as opener:
+            request = opener.return_value.open
+            reply = request.return_value.__enter__.return_value
+            reply.status = 200
+            job = {
+                "id": 123,
+                "title": "Data Engineer",
+                "absolute_url": "https://example.org/123",
+            }
+            reply.read.return_value = json.dumps(
+                {"jobs": [job, job, job | {"id": 456, "title": "Receptionist"}]}
+            ).encode()
+            self.assertIn("1 new findings", cycle(self.db, cfg))
+            request.assert_called_once_with(
+                "https://boards-api.greenhouse.io/v1/boards/example/jobs",
+                timeout=cfg.timeout,
+            )
+            self.assertIn("0 new findings", cycle(self.db, cfg))
+            self.assertIn(
+                "https://example.org/123", next(queue(self.db))["source_evidence"]
+            )
+
+    def test_removed_lead_cannot_be_approved_from_stale_tab(self):
+        path = self.cfg.home / "leads.json"
+        path.write_bytes(self.cfg.leads.read_bytes())
+        cfg = replace(self.cfg, leads=path)
+        cycle(self.db, cfg)
+        old_id = self.ids("stage")[0]
+        path.write_text("[]")
+        self.assertIn("No active candidates", cycle(self.db, cfg))
+        self.assertEqual(list(queue(self.db)), [])
+        self.assertEqual(status(self.db)["pending"], 0)
+        with self.assertRaisesRegex(ValueError, "inactive"):
+            decide(self.db, cfg, [old_id], True)
+        path.write_bytes(self.cfg.leads.read_bytes())
+        self.assertIn("0 new findings", cycle(self.db, cfg))
+        self.assertIn(old_id, self.ids("stage"))
+
+
+class Dashboard(Workspace):
+    def setUp(self):
+        super().setUp()
+        path = self.cfg.home / "local.json"
+        item = json.loads(self.cfg.leads.read_text())[0]
+        item["title"] = "Data <script>alert(1)</script>"
+        path.write_text(json.dumps([item]))
+        self.cfg = replace(self.cfg, leads=path)
+        cycle(self.db, self.cfg)
+        self.host = self.enterContext(serving(server(self.cfg, 0)))
+
+    def request(self, path="/", body=None, **headers):
+        conn = http.client.HTTPConnection(self.host, timeout=5)
+        try:
+            if body is not None:
+                headers.setdefault("Origin", "http://" + self.host)
+                headers["Content-Type"] = "application/x-www-form-urlencoded"
+            conn.request("GET" if body is None else "POST", path, body, headers)
+            response = conn.getresponse()
+            return response.status, response.read().decode()
+        finally:
+            conn.close()
+
+    def test_browser_review_and_guards(self):
+        code, page = self.request()
+        self.assertEqual(code, 200)
+        self.assertIn("What To Do Next", page)
+        self.assertNotIn("<script>", page)
+        self.assertIn("&lt;script&gt;", page)
+        self.assertEqual(self.request(Host="other.local")[0], 403)
+        token = re.search('name="token" value="([^"]+)"', page)[1]
+        form = dict(token=token, id=self.ids("stage")[0], decision="approve")
+        body = urlencode(form)
+        self.assertEqual(
+            self.request("/decide", body, Origin="https://other.invalid")[0], 403
+        )
+        self.assertEqual(
+            self.request("/decide", urlencode(form | {"token": "wrong"}))[0], 403
+        )
+        self.assertEqual(self.one("SELECT count(*) FROM staged"), 0)
+        self.assertEqual(self.request("/decide", body)[0], 303)
+        self.assertEqual(self.one("SELECT count(*) FROM staged"), 1)
+        self.assertEqual(self.request("/decide", body)[0], 400)
+        reject = urlencode(
+            form | {"id": self.ids("shortlist")[0], "decision": "reject"}
+        )
+        self.assertEqual(self.request("/decide", reject)[0], 303)
+        self.assertIn("rejected", self.request("/history")[1])
+        self.assertIn("No active candidates", self.request()[1])
+
+
+class CLI(Workspace):
+    def command(self, *args):
+        return [sys.executable, "-m", "sovereign", "--home", str(self.cfg.home), *args]
+
+    def run_cli(self, *args):
+        return subprocess.check_output(
+            self.command(*args), cwd=ROOT, timeout=15, encoding="utf-8"
+        )
+
+    def test_cli_end_to_end(self):
+        self.assertIn("9 new pending", self.run_cli("run-once"))
+        actions = json.loads(self.run_cli("queue"))
+        self.assertIn("approved", self.run_cli("approve", actions[0]["action_id"]))
+        self.assertIn("rejected", self.run_cli("reject", actions[1]["action_id"]))
+        self.assertIn("Shortlisted", self.run_cli("brief"))
+        self.assertEqual(json.loads(self.run_cli("status"))["pending"], 7)
+        self.assertIn("0 new findings", self.run_cli("run-once"))
+
+    def test_bounded_daemon_shutdown(self):
+        if os.name == "nt":
+            self.skipTest("POSIX signal test")
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            self.db.execute("UPDATE scheduler SET next_run=0, daemon_state='starting'")
+            initial = status(self.db)["usage"]["cycles"]
+            proc = subprocess.Popen(self.command("daemon"), cwd=ROOT)
+            try:
+                deadline = time.monotonic() + 10
+                while time.monotonic() < deadline:
+                    snapshot = status(self.db)
+                    if (
+                        snapshot["usage"]["cycles"] > initial
+                        and snapshot["recent"][0]["status"] == "ok"
+                    ):
+                        break
+                    time.sleep(0.05)
+                else:
+                    self.fail("No completed daemon cycle")
+                proc.send_signal(sig)
+                self.assertEqual(proc.wait(timeout=5), 0)
+                self.assertEqual(status(self.db)["daemon_state"], "stopped")
+                self.assertEqual(status(self.db)["pending"], 9)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait()

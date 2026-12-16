@@ -1,0 +1,47 @@
+"""Run only repository-owned, input-free examples in a disposable directory."""
+
+import json
+import os
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+from .policy import autopilot
+
+FILES = {"csv": "csv_audit.py", "text": "text_counts.py"}
+
+
+@autopilot
+def build(cfg, key, project):
+    name = FILES[project]
+    parent = cfg.home / "proof"
+    parent.mkdir(exist_ok=True)
+    target = parent / key
+    if target.exists():
+        # A crash can leave a completed atomic rename before the finding commit.
+        return str(target.relative_to(cfg.home))
+    with tempfile.TemporaryDirectory(dir=parent) as tmp:
+        folder = Path(tmp) / "artifact"
+        folder.mkdir()
+        (folder / name).write_bytes(
+            (Path(__file__).parent / "templates" / name).read_bytes()
+        )
+        proc = subprocess.run(
+            [sys.executable, "-I", "-S", "-B", name],
+            cwd=folder,
+            env={k: os.environ[k] for k in ("SYSTEMROOT", "WINDIR") if k in os.environ},
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=10,
+            check=True,
+        )
+        result = json.loads(proc.stdout)
+        if result["tests"] < 2:
+            raise RuntimeError("Proof tests did not run")
+        result["python"] = sys.version.split()[0]
+        (folder / "results.json").write_text(
+            json.dumps(result, indent=2), encoding="utf-8"
+        )
+        folder.rename(target)
+    return str(target.relative_to(cfg.home))

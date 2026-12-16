@@ -1,0 +1,23 @@
+[
+  {
+    "kind": "income",
+    "title": "Offer a CSV quality check for small businesses",
+    "evidence": "Sample service hypothesis, no buyer confirmed. Python CSV documentation https://docs.python.org/3/library/csv.html supports the technical approach only.",
+    "step": "Run the sample audit, document its limits and define a fixed scope using synthetic or explicitly authorized data.",
+    "payoff": 120, "chance": 0.3, "points": 2, "minutes": 90, "project": "csv"
+  },
+  {
+    "kind": "portfolio",
+    "title": "Publishable Python text frequency benchmark",
+    "evidence": "Sample project idea. Compare counts against https://docs.python.org/3/library/collections.html#collections.Counter using original text.",
+    "step": "Reproduce the benchmark locally, add a multilingual fixture and explain how tokenization affects the result in a private case study.",
+    "payoff": 0, "chance": 0, "points": 4, "minutes": 60, "project": "text"
+  },
+  {
+    "kind": "income",
+    "title": "Research price differences in licensed wholesale CSV catalogs",
+    "evidence": "Sample resale research niche. No catalog, supplier rights or margins verified. The CSV audit checks input quality only.",
+    "step": "Compare three permitted sample rows after fees, returns and taxes. Verify resale rights and local rules before considering any transaction.",
+    "payoff": 75, "chance": 0.2, "points": 1, "minutes": 75, "project": "csv"
+  }
+]

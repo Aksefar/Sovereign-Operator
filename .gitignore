@@ -1,0 +1,9 @@
+.operator/
+.env
+.venv*/
+__pycache__/
+*.py[cod]
+*.sqlite*
+.ruff_cache/
+local.toml
+local-leads.json
