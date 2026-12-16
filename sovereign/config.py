@@ -10,6 +10,7 @@ from urllib.parse import urlsplit
 class Settings:
     home: Path
     leads: Path
+    models_file: Path
     provider: str
     endpoint: str
     fast_model: str
@@ -34,6 +35,9 @@ def load(config=None, home=None):
         if f"SO_{name.upper()}" in os.environ:
             data[name] = os.environ[f"SO_{name.upper()}"]
     data["leads"] = path.parent / data["leads"]
+    data["models_file"] = Path(
+        os.getenv("SO_MODELS", path.parent / "models.yaml")
+    ).resolve()
     cfg = Settings(
         home=Path(home or os.getenv("SO_HOME", ".operator")).resolve(), **data
     )

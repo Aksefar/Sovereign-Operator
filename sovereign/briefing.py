@@ -49,3 +49,13 @@ def brief(db, cfg):
     body = "\n".join(lines)
     db.execute("INSERT OR REPLACE INTO brief VALUES(1,?,?)", (time.time(), body))
     return body
+
+
+@autopilot
+def directive(lead, note, ask):
+    return ask(
+        "reasoning",
+        "Recommend a concrete local verification step before any commitment. One sentence.",
+        dict(title=lead["title"], minutes=lead["minutes"], analysis=note[:1800]),
+        depth=4,
+    )

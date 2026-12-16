@@ -67,10 +67,16 @@ class Inference(Workspace):
         ]:
             self.requests.clear()
             cycle(self.db, replace(self.cfg, provider=provider))
-            self.assertEqual([p for p, _ in self.requests], [path, path])
+            self.assertEqual([p for p, _ in self.requests], [path] * 5)
             self.assertEqual(
                 [b["model"] for _, b in self.requests],
-                [self.cfg.heavy_model, self.cfg.fast_model],
+                [
+                    self.cfg.fast_model,
+                    self.cfg.heavy_model,
+                    self.cfg.fast_model,
+                    self.cfg.fast_model,
+                    self.cfg.heavy_model,
+                ],
             )
             for _, payload in self.requests:
                 self.assertFalse(payload["stream"])
@@ -85,7 +91,7 @@ class Inference(Workspace):
             ).fetchone()
             self.assertIn(self.cfg.heavy_model, note)
             self.assertIn(self.cfg.fast_model, draft)
-        self.assertEqual(status(self.db)["usage"]["calls"], 4)
+        self.assertEqual(status(self.db)["usage"]["calls"], 10)
 
     def test_daily_reservations_fallback_and_replay(self):
         cycle(self.db, replace(self.cfg, max_tokens_per_day=1))
@@ -98,14 +104,21 @@ class Inference(Workspace):
         self.assertEqual(len(self.requests), 1)
 
     def test_connection_failure_is_charged(self):
-        with (
-            patch("http.client.HTTPConnection.request", side_effect=TimeoutError),
-            self.assertRaises(TimeoutError),
-        ):
-            cycle(self.db, self.cfg)
-        self.assertEqual(status(self.db)["usage"]["calls"], 1)
-        self.assertEqual(status(self.db)["failures"], 1)
-        self.assertEqual(status(self.db)["pending"], 0)
+        with patch("http.client.HTTPConnection.request", side_effect=TimeoutError):
+            result = cycle(self.db, self.cfg)
+        self.assertIn("What To Do Next", result)
+        self.assertEqual(status(self.db)["usage"]["calls"], 2)
+        self.assertGreater(
+            status(self.db)["usage"]["tokens"], 2 * self.cfg.output_tokens
+        )
+        self.assertEqual(
+            self.one(
+                "SELECT count(*) FROM model_health WHERE last_error='TimeoutError'"
+            ),
+            2,
+        )
+        self.assertEqual(status(self.db)["failures"], 0)
+        self.assertEqual(status(self.db)["pending"], 3)
 
 
 class Listings(Workspace):
@@ -175,6 +188,45 @@ class Dashboard(Workspace):
         finally:
             conn.close()
 
+    def test_web_model_controls(self):
+        code, page = self.request("/models/new")
+        self.assertEqual(code, 200)
+        token = re.search('name="token" value="([^"]+)"', page)[1]
+        spec = dict(
+            token=token,
+            id="browser",
+            provider="ollama",
+            model_name="<script>X</script>",
+            priority=10,
+            capability_tier="fast",
+            strengths="drafting,classification",
+            daily_token_limit=2500,
+            rpm_limit=4,
+        )
+        self.assertEqual(
+            self.request("/models/add", urlencode(spec | {"token": "wrong"}))[0], 403
+        )
+        self.assertEqual(
+            self.request("/models/add", urlencode(spec | {"api_key_env": "HOME"}))[0],
+            400,
+        )
+        self.assertEqual(self.request("/models/add", urlencode(spec))[0], 303)
+        code, body = self.request("/models")
+        self.assertEqual(code, 200)
+        self.assertIn("2,500", body)
+        self.assertIn("disabled", body)
+        self.assertNotIn("<script>", body)
+        self.assertIn("Recent routing", body)
+        self.assertEqual(
+            self.request(
+                "/models/toggle",
+                urlencode(dict(token=token, id="browser", enabled="yes")),
+            )[0],
+            303,
+        )
+        self.assertIn("Disable", self.request("/models")[1])
+        self.assertEqual(self.one("SELECT enabled FROM models WHERE id='browser'"), 1)
+
     def test_browser_review_and_guards(self):
         code, page = self.request()
         self.assertEqual(code, 200)
@@ -211,6 +263,33 @@ class CLI(Workspace):
         return subprocess.check_output(
             self.command(*args), cwd=ROOT, timeout=15, encoding="utf-8"
         )
+
+    def test_model_cli(self):
+        self.run_cli(
+            "add-model",
+            "custom",
+            "--provider",
+            "openai_compatible",
+            "--base-url",
+            "http://127.0.0.1:1234/v1",
+            "--model-name",
+            "abc",
+            "--tier",
+            "frontier",
+            "--strengths",
+            "research,coding",
+        )
+        self.assertEqual(json.loads(self.run_cli("models"))[0]["status"], "disabled")
+        self.run_cli("toggle-model", "custom", "--enabled")
+        self.assertTrue(json.loads(self.run_cli("list-models"))[0]["enabled"])
+        preview = json.loads(
+            self.run_cli("test-routing", "--task", "coding", "--depth", "5")
+        )
+        self.assertEqual(preview["complexity"], "high")
+        self.assertEqual(preview["chosen_model"], "custom")
+        self.assertEqual(json.loads(self.run_cli("routes")), [])
+        self.run_cli("toggle-model", "custom")
+        self.assertFalse(json.loads(self.run_cli("models"))[0]["enabled"])
 
     def test_cli_end_to_end(self):
         self.assertIn("9 new pending", self.run_cli("run-once"))

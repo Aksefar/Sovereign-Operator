@@ -45,3 +45,20 @@ def build(cfg, key, project):
         )
         folder.rename(target)
     return str(target.relative_to(cfg.home))
+
+
+@autopilot
+def review_proof(cfg, proof, project, ask):
+    results = json.loads(
+        (cfg.home / proof / "results.json").read_text(encoding="utf-8")
+    )
+    return ask(
+        "coding",
+        "Suggest one missing edge-case test for this Python demo. Return prose only.",
+        dict(
+            project=FILES[project],
+            tests=results["tests"],
+            repetitions=results["repetitions"],
+        ),
+        depth=2,
+    )

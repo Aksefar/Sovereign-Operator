@@ -6,12 +6,15 @@ import sqlite3
 import subprocess
 import sys
 import time
+from functools import partial
 
-from .briefing import brief
-from .builder import build
+from .briefing import brief, directive
+from .builder import build, review_proof
 from .policy import enqueue
+from .registry import sync
+from .router import infer
 from .store import day, sync_sources, usage, write
-from .workers import analyze, draft, hunt
+from .workers import analyze, assess_match, draft, hunt
 
 LEASE = 300
 ERRORS = (
@@ -21,6 +24,7 @@ ERRORS = (
     IndexError,
     OSError,
     RuntimeError,
+    AttributeError,
     sqlite3.Error,
     subprocess.SubprocessError,
     http.client.HTTPException,
@@ -38,6 +42,8 @@ def claim(db, cfg, scheduled):
         if db.execute("SELECT 1 FROM runs WHERE status='running'").fetchone():
             if now - (state["heartbeat"] or 0) < LEASE:
                 raise Paused("Another cycle is running")
+            db.execute("""UPDATE routes SET outcome='interrupted'
+                WHERE outcome='reserved' AND run_id IN (SELECT id FROM runs WHERE status='running')""")
             db.execute(
                 "UPDATE runs SET status='interrupted',ended=? WHERE status='running'",
                 (now,),
@@ -94,6 +100,8 @@ def cycle(db, cfg, scheduled=False, stop=None):
     state = "ok"
     try:
         # Goal -> matching leads -> analysis -> tested proof -> draft -> decisions.
+        sync(db, cfg)
+        ask = partial(infer, cfg, db, run=run, stop=stop)
         eligible, candidates = hunt(cfg, db)
         with write(db):
             touch(db, run)
@@ -105,14 +113,24 @@ def cycle(db, cfg, scheduled=False, stop=None):
                 break
             with write(db):
                 touch(db, run)
-            note = analyze(cfg, db, lead)
+            match = assess_match(lead, ask)
+            note = analyze(lead, ask, match)
             proof = build(cfg, key, lead["project"])
             if stop and stop.is_set():
                 state = "interrupted"
                 break
             with write(db):
                 touch(db, run)
-            pitch = draft(cfg, db, lead)
+            suggestion = review_proof(cfg, proof, lead["project"], ask)
+            if suggestion:
+                note += " Unverified test idea — " + suggestion
+            pitch = draft(lead, ask)
+            next_step = directive(lead, note, ask)
+            if next_step:
+                note += " Suggested check (unverified) — " + next_step
+            if stop and stop.is_set():
+                state = "interrupted"
+                break
             with write(db):
                 touch(db, run)
                 db.execute(

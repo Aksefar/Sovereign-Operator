@@ -19,6 +19,20 @@ CREATE UNIQUE INDEX IF NOT EXISTS one_worker ON runs(status) WHERE status='runni
 CREATE TABLE IF NOT EXISTS usage(
  day TEXT PRIMARY KEY, cycles INTEGER DEFAULT 0, calls INTEGER DEFAULT 0, tokens INTEGER DEFAULT 0
 );
+CREATE TABLE IF NOT EXISTS models(
+ id TEXT PRIMARY KEY, source TEXT NOT NULL, spec TEXT NOT NULL, enabled INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS model_health(
+ id TEXT PRIMARY KEY, cooldown_until REAL DEFAULT 0, last_error TEXT, failures INTEGER DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS routes(
+ id INTEGER PRIMARY KEY, created REAL NOT NULL, day TEXT NOT NULL, run_id INTEGER REFERENCES runs,
+ task_type TEXT NOT NULL, complexity TEXT NOT NULL, chosen_model TEXT, reason TEXT NOT NULL,
+ fallback_chain_used TEXT NOT NULL, outcome TEXT NOT NULL, prompt_tokens INTEGER DEFAULT 0,
+ completion_tokens INTEGER DEFAULT 0, tokens_used INTEGER DEFAULT 0, estimated INTEGER DEFAULT 1
+);
+CREATE INDEX IF NOT EXISTS daily_routes ON routes(day,chosen_model);
+CREATE INDEX IF NOT EXISTS minute_routes ON routes(chosen_model,created);
 CREATE TABLE IF NOT EXISTS goals(name TEXT PRIMARY KEY, spec TEXT, active INTEGER);
 CREATE TABLE IF NOT EXISTS eligible(key TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS findings(

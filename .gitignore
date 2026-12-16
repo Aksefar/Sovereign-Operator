@@ -7,3 +7,10 @@ __pycache__/
 .ruff_cache/
 local.toml
 local-leads.json
+.env.*
+!.env.example
+*.db
+*.db-*
+node_modules/
+models.yaml
+models.yml

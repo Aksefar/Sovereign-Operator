@@ -29,6 +29,7 @@ class Workspace(unittest.TestCase):
         self.addCleanup(env.stop)
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
+        os.environ["SO_MODELS"] = str(Path(tmp.name) / "models.yaml")
         self.cfg = load(ROOT / "config.toml", tmp.name)
         self.db = connect(self.cfg)
         self.addCleanup(self.db.close)

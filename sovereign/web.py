@@ -7,6 +7,7 @@ from html import escape
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs
 
+from .model_ui import change, render_models
 from .policy import Tier, decide, queue
 from .store import connect, status
 from .supervisor import ERRORS
@@ -83,7 +84,7 @@ def render(db, token, history):
     <title>Sovereign Operator</title><style>{STYLE}</style>
     <header><div><h1>Sovereign Operator</h1><small>LOCAL WORKSPACE / HUMAN REVIEW</small></div></header>
     <main><nav><span>Last worker heartbeat · {stamp(stats["heartbeat"])}</span>
-    <a href="/">Pending ({stats["pending"]})</a><a href="/history">Decision history</a></nav>
+    <a href="/">Pending ({stats["pending"]})</a><a href="/history">Decision history</a><a href="/models">Models &amp; routing</a></nav>
     <section><div><h2>What To Do Next</h2><article><p><small>BRIEF / {stamp(snapshot["created"] if snapshot else None)}</small></p>
     <pre>{escape(body)}</pre></article></div>
     <div><h2>{"Decision history" if history else "Approval queue"}</h2>
@@ -108,12 +109,22 @@ def server(cfg, port):
         def do_GET(self):
             if not self.allowed():
                 return self.send_error(403)
-            if self.path not in ("/", "/history"):
+            if self.path not in ("/", "/history", "/models", "/models/new"):
                 return self.send_error(404)
             with closing(connect(cfg, False)) as db:
-                page = render(db, token, self.path == "/history").encode()
+                if self.path.startswith("/models"):
+                    try:
+                        page = render_models(
+                            db, cfg, token, self.path == "/models/new", STYLE, stamp
+                        ).encode()
+                    except ERRORS:
+                        return self.send_error(400, "Check the model configuration")
+                else:
+                    page = render(db, token, self.path == "/history").encode()
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
+            if self.path == "/models":
+                self.send_header("Refresh", "15")
             self.send_header("Cache-Control", "no-store")
             self.send_header(
                 "Content-Security-Policy",
@@ -130,27 +141,33 @@ def server(cfg, port):
             ):
                 return self.send_error(403)
             if (
-                self.path != "/decide"
+                self.path not in ("/decide", "/models/add", "/models/toggle")
                 or self.headers.get_content_type()
                 != "application/x-www-form-urlencoded"
             ):
                 return self.send_error(400)
             try:
                 size = int(self.headers.get("Content-Length", "0"))
-                if not 0 < size <= 2048:
+                if not 0 < size <= 8192:
                     return self.send_error(413)
                 fields = parse_qs(self.rfile.read(size).decode(), strict_parsing=True)
                 if not secrets.compare_digest(fields["token"][0], token):
                     return self.send_error(403)
-                decision = fields["decision"][0]
-                if decision not in ("approve", "reject"):
-                    return self.send_error(400)
                 with closing(connect(cfg, False)) as db:
-                    decide(db, cfg, fields["id"], decision == "approve")
+                    if self.path == "/decide":
+                        decision = fields["decision"][0]
+                        if decision not in ("approve", "reject"):
+                            return self.send_error(400)
+                        decide(db, cfg, fields["id"], decision == "approve")
+                    else:
+                        change(db, cfg, self.path, fields)
             except ERRORS:
-                return self.send_error(400, "Invalid or stale decision")
+                return self.send_error(
+                    400,
+                    "Invalid or stale submission. Check model ID, URL, key binding and fields.",
+                )
             self.send_response(303)
-            self.send_header("Location", "/")
+            self.send_header("Location", "/" if self.path == "/decide" else "/models")
             self.end_headers()
 
     return ThreadingHTTPServer(("127.0.0.1", port), Handler)
