@@ -10,6 +10,54 @@ from .supervisor import daemon
 from .web import server
 
 
+def register_stop(window, halt):
+    """Subscribe only to the stop chord on X11. Qt remains the focused fallback."""
+    if sys.platform == "linux":
+        from PySide6.QtCore import QTimer
+        from Xlib import XK, X, display
+
+        connection = display.Display()
+        code = connection.keysym_to_keycode(XK.string_to_keysym("F12"))
+        if not code:
+            connection.close()
+            raise RuntimeError("Missing F12 key mapping")
+        root = connection.screen().root
+        for extra in (0, X.LockMask, X.Mod2Mask, X.LockMask | X.Mod2Mask):
+            root.grab_key(
+                code,
+                X.ControlMask | X.ShiftMask | extra,
+                False,
+                X.GrabModeAsync,
+                X.GrabModeAsync,
+            )
+        connection.sync()
+
+        def dispatch():
+            while connection.pending_events():
+                event = connection.next_event()
+                if event.type == X.KeyPress and event.detail == code:
+                    halt()
+
+        timer = QTimer(window)
+        timer.timeout.connect(dispatch)
+        timer.start(50)
+
+        def release():
+            timer.stop()
+            connection.close()
+    else:
+        from pynput.keyboard import GlobalHotKeys
+
+        listener = GlobalHotKeys({"<ctrl>+<shift>+<f12>": halt})
+        listener.start()
+
+        def release():
+            listener.stop()
+            listener.join(timeout=2)
+
+    return release
+
+
 def launch(cfg, port, stop):
     if sys.platform == "linux" and not any(
         os.getenv(k) for k in ("DISPLAY", "WAYLAND_DISPLAY", "QT_QPA_PLATFORM")
@@ -18,7 +66,7 @@ def launch(cfg, port, stop):
             "No desktop display. Use WSLg or a graphical login, or run python -m sovereign start for the browser dashboard."
         )
     from PySide6.QtCore import Qt, QTimer, QUrl
-    from PySide6.QtGui import QIcon
+    from PySide6.QtGui import QIcon, QKeySequence, QShortcut
     from PySide6.QtWebEngineCore import QWebEnginePage, QWebEngineSettings
     from PySide6.QtWebEngineWidgets import QWebEngineView
     from PySide6.QtWidgets import QApplication, QMainWindow
@@ -63,6 +111,17 @@ def launch(cfg, port, stop):
         view.setPage(page)
         view.setContextMenuPolicy(Qt.ContextMenuPolicy.NoContextMenu)
         window.setCentralWidget(view)
+        shortcut = QShortcut(QKeySequence("Ctrl+Shift+F12"), window)
+        shortcut.activated.connect(httpd.operator.halt)
+        release = None
+        if os.environ.get("QT_QPA_PLATFORM") != "offscreen":
+            try:
+                release = register_stop(window, httpd.operator.halt)
+            except Exception:
+                print(
+                    "Global stop shortcut unavailable. Use the window shortcut or Emergency stop.",
+                    flush=True,
+                )
         timer = QTimer(window)
         timer.timeout.connect(lambda: app.quit() if stop.is_set() else None)
         timer.start(200)
@@ -79,8 +138,11 @@ def launch(cfg, port, stop):
             window.show()
             app.exec()
         finally:
+            httpd.operator.halt()
             stop.set()
             httpd.shutdown()
             api.join()
             worker.join()
+            if release:
+                release()
             window.close()

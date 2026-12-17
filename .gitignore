@@ -36,3 +36,7 @@ secrets/
 *.dmp
 core
 core.[0-9]*
+*.db.*
+*.secret
+secrets.*
+.playwright/

@@ -1,0 +1,410 @@
+"""Finite computer capabilities. Tool names and arguments never become shell syntax."""
+
+import asyncio
+import io
+import json
+import os
+import shutil
+import stat
+import subprocess
+import sys
+import time
+from pathlib import Path
+from urllib.parse import urlsplit
+
+# Permission and exact argument schema are shared by the planner, UI and dispatcher.
+TOOLS = {
+    "list": ("read", {}),
+    "read": ("read", {"path": "file"}),
+    "write": ("execution", {"path": "file", "text": "text"}),
+    "shell": (
+        "execution",
+        {"command": "pwd|ls|cat|wc|sort|head|tail", "path": "file or empty"},
+    ),
+    "script": ("execution", {"code": "JavaScript expression", "input": "text"}),
+    "browser.navigate": ("browser", {"url": "https:// or http://"}),
+    "browser.click": ("browser", {"selector": "CSS"}),
+    "browser.fill": ("browser", {"selector": "CSS", "text": "text"}),
+    "browser.scrape": ("browser", {"selector": "CSS"}),
+    "browser.screenshot": ("browser", {}),
+    "desktop.capture": ("desktop", {}),
+    "desktop.move": ("desktop", {"x": "integer", "y": "integer"}),
+    "desktop.click": (
+        "desktop",
+        {"x": "integer", "y": "integer", "button": "left|right|middle"},
+    ),
+    "desktop.drag": (
+        "desktop",
+        {"x": "integer", "y": "integer", "toX": "integer", "toY": "integer"},
+    ),
+    "desktop.scroll": ("desktop", {"amount": "integer"}),
+    "desktop.type": ("desktop", {"text": "text"}),
+    "desktop.hotkey": ("desktop", {"keys": "keys joined by +"}),
+}
+
+RISKS = {
+    "execution": "Runs local code or changes workspace files.",
+    "browser": "External site. May send data, submit forms or make purchases.",
+    "desktop": "Live screen. May expose private data or control the focused app.",
+}
+
+MAX_FILE = 65536
+BROWSER_AGENT = "SovereignOperatorAutomation"
+
+
+class ToolError(ValueError):
+    pass
+
+
+def validate(name, args, settings):
+    if not isinstance(name, str) or name not in TOOLS or not isinstance(args, dict):
+        raise ToolError("Unknown tool or invalid arguments")
+    group, schema = TOOLS[name]
+    if not settings[group]:
+        raise ToolError(f"Enable {group} access in Settings first.")
+    if schema.keys() != args.keys():
+        raise ToolError(f"Expected {name} arguments {', '.join(schema)}")
+    for field, kind in schema.items():
+        value = args[field]
+        if kind == "integer":
+            if type(value) is not int or not (
+                -50 <= value <= 50 if field == "amount" else 0 <= value < 32768
+            ):
+                raise ToolError("Invalid coordinate or scroll amount")
+        elif (
+            not isinstance(value, str)
+            or len(value.encode()) > 16000
+            or "\0" in value
+            or ("|" in kind and value not in kind.split("|"))
+        ):
+            raise ToolError(f"Invalid {field}")
+    if name == "browser.navigate":
+        url = urlsplit(args["url"])
+        if (
+            url.scheme not in ("http", "https")
+            or not url.hostname
+            or url.username is not None
+        ):
+            raise ToolError("Enter an HTTP(S) URL without credentials")
+    if name == "desktop.type" and (
+        len(args["text"]) > 1000 or not args["text"].isascii()
+    ):
+        raise ToolError("Desktop typing accepts up to 1,000 ASCII characters.")
+    return group
+
+
+def check(stop):
+    if stop.is_set():
+        raise InterruptedError("Stopped")
+
+
+def child_env():
+    return {
+        k: v
+        for k, v in os.environ.items()
+        if k.upper()
+        in {
+            "PATH",
+            "SYSTEMROOT",
+            "WINDIR",
+            "TEMP",
+            "TMP",
+            "LANG",
+            "HOME",
+            "USERPROFILE",
+            "DISPLAY",
+            "WAYLAND_DISPLAY",
+            "XAUTHORITY",
+            "XDG_RUNTIME_DIR",
+            "LOCALAPPDATA",
+            "APPDATA",
+        }
+    }
+
+
+def javascript(code, value):
+    import quickjs
+
+    context = quickjs.Context()
+    context.set_memory_limit(16 * 1024 * 1024)
+    context.set_time_limit(2)
+    context.set("input", value)
+    # No host objects, module loader or filesystem bindings.
+    return context.eval("JSON.stringify((" + code + "\n))") or "undefined"
+
+
+def command(root, cmd, data, stop):
+    """Fixed executables, no interactive stdin, bounded time and kill on stop."""
+    with subprocess.Popen(
+        cmd,
+        cwd=root,
+        env=child_env(),
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    ) as proc:
+        deadline = time.monotonic() + 5
+        try:
+            while time.monotonic() < deadline:
+                check(stop)
+                try:
+                    output, _ = proc.communicate(data, timeout=0.1)
+                    if proc.returncode:
+                        raise ToolError(
+                            "Command failed. Check syntax and resource limits."
+                        )
+                    return output[:MAX_FILE].decode("utf-8", "replace")
+                except subprocess.TimeoutExpired:
+                    data = None
+            raise ToolError("Command timed out")
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+
+
+def shell(root, action, data, stop):
+    if os.name == "nt":
+        scripts = {
+            "pwd": "Get-Location | Select-Object -ExpandProperty Path",
+            "ls": "Get-ChildItem -Name",
+            "cat": "$input",
+            "wc": "$input | Measure-Object -Line -Word -Character",
+            "head": "$input | Select-Object -First 10",
+            "tail": "$input | Select-Object -Last 10",
+            "sort": "$input | Sort-Object",
+        }
+        program = (
+            Path(os.environ["SystemRoot"])
+            / "System32/WindowsPowerShell/v1.0/powershell.exe"
+        )
+        cmd = [
+            program,
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "@([Console]::In.ReadToEnd() -split '\\n') | & { " + scripts[action] + " }",
+        ]
+    else:
+        cmd = [shutil.which(action, path=os.defpath) or "/usr/bin/" + action]
+    return command(root, cmd, data, stop)
+
+
+def file_path(root, filename):
+    # A single directory also rules out traversal via intermediate symlinks.
+    if (
+        not filename
+        or filename.startswith(".")
+        or any(c in filename for c in "/\\:")
+        or not filename.isprintable()
+        or len(filename) > 200
+        or filename != filename.strip()
+        or filename.endswith(".")
+        or (os.name == "nt" and Path(filename).is_reserved())
+    ):
+        raise ToolError("Use a plain file name in the operator workspace.")
+    path = root / filename
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return path
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise ToolError("Links and special files are blocked.")
+    return path
+
+
+def local(home, name, args, stop):
+    root = home / "workspace"
+    root.mkdir(mode=0o700, exist_ok=True)
+    if root.resolve() != root:
+        raise ToolError("Workspace links are blocked.")
+    if name == "list":
+        return (
+            "\n".join(sorted(p.name for p in root.iterdir())[:500]) or "Empty workspace"
+        )
+    if name == "script":
+        return command(
+            root,
+            [sys.executable, "-I", str(Path(__file__).resolve())],
+            json.dumps(args).encode(),
+            stop,
+        )
+    if name == "shell" and args["command"] in ("pwd", "ls"):
+        return shell(root, args["command"], b"", stop)
+    path = file_path(root, args["path"])
+    flags = getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    if name == "write":
+        import tempfile
+
+        with tempfile.NamedTemporaryFile(dir=root, delete=False) as temp:
+            temp.write(args["text"].encode())
+        try:
+            check(stop)
+            os.replace(temp.name, path)
+        finally:
+            Path(temp.name).unlink(missing_ok=True)
+        return "Saved " + path.name
+    with os.fdopen(os.open(path, flags | os.O_RDONLY), "rb") as f:
+        data = f.read(MAX_FILE + 1)
+    if len(data) > MAX_FILE:
+        raise ToolError("File exceeds 64 KiB.")
+    if name == "read":
+        return data.decode("utf-8")
+    return shell(root, args["command"], data, stop)
+
+
+def desktop(name, args, stop):
+    import pyautogui as gui
+    from PIL import ImageGrab
+
+    if name != "desktop.capture" and stop.wait(3):
+        raise InterruptedError
+    check(stop)
+    point = (args.get("x"), args.get("y"))
+    if point[0] is not None and not gui.onScreen(*point):
+        raise ToolError("Point is off screen.")
+    if name == "desktop.move":
+        gui.moveTo(*point)
+    elif name == "desktop.click":
+        gui.click(*point, button=args["button"])
+    elif name == "desktop.drag":
+        if not gui.onScreen(args["toX"], args["toY"]):
+            raise ToolError("Destination is off screen.")
+        gui.moveTo(*point)
+        check(stop)
+        gui.mouseDown()
+        try:
+            for n in range(1, 21):
+                check(stop)
+                gui.moveTo(
+                    *(
+                        round(point[i] + (args[k] - point[i]) * n / 20)
+                        for i, k in enumerate(("toX", "toY"))
+                    ),
+                    _pause=False,
+                )
+                stop.wait(0.02)
+        finally:
+            gui.mouseUp()
+    elif name == "desktop.scroll":
+        gui.scroll(args["amount"])
+    elif name == "desktop.type":
+        for char in args["text"]:
+            check(stop)
+            gui.write(char, interval=0.02, _pause=False)
+    elif name == "desktop.hotkey":
+        keys = args["keys"].lower().split("+")
+        if not 1 <= len(keys) <= 5 or any(key not in gui.KEYBOARD_KEYS for key in keys):
+            raise ToolError("Unknown key combination.")
+        gui.hotkey(*keys)
+    check(stop)
+    screen = ImageGrab.grab().convert("RGB")
+    buf = io.BytesIO()
+    screen.save(buf, format="JPEG", quality=75)
+    return f"Screen {screen.width} × {screen.height}", buf.getvalue()
+
+
+def chromium_path():
+    return (
+        os.getenv("SO_CHROMIUM")
+        or shutil.which("chromium")
+        or shutil.which("chromium-browser")
+    )
+
+
+class Browser:
+    """One temporary browser per turn. Keep the same page across approved calls."""
+
+    driver = browser = page = None
+
+    async def close(self):
+        try:
+            if self.browser:
+                await self.browser.close()
+        finally:
+            if self.driver:
+                await self.driver.stop()
+
+    async def action(self, name, args, headed):
+        if not self.page:
+            if name != "browser.navigate":
+                raise ToolError("Navigate first in this turn.")
+            from playwright.async_api import async_playwright
+
+            self.driver = await async_playwright().start()
+            self.browser = await self.driver.chromium.launch(
+                headless=not headed,
+                chromium_sandbox=True,
+                executable_path=chromium_path(),
+                env=child_env(),
+                timeout=15000,
+            )
+            self.page = await self.browser.new_page(
+                accept_downloads=False,
+                service_workers="block",
+                user_agent=f"Mozilla/5.0 AppleWebKit/537.36 Chrome/{self.browser.version} Safari/537.36 {BROWSER_AGENT}",
+            )
+            self.page.set_default_timeout(10000)
+        page = self.page
+        if name != "browser.navigate":
+            # Flush any navigations that arrived while the operator was reviewing.
+            expected = page.url
+            await page.title()
+            if page.url != expected:
+                raise ToolError("Page changed during approval. Request a new action.")
+        if name == "browser.navigate":
+            await page.goto(args["url"], wait_until="domcontentloaded")
+        elif name == "browser.click":
+            await page.locator(args["selector"]).click()
+        elif name == "browser.fill":
+            await page.locator(args["selector"]).fill(args["text"])
+        text = await page.locator(
+            args["selector"] if name == "browser.scrape" else "body"
+        ).inner_text()
+        image = await page.screenshot(type="jpeg", quality=75, timeout=5000)
+        return page.url + "\n" + text[:6000], image
+
+    async def run(self, name, args, headed, stop):
+        task = asyncio.create_task(self.action(name, args, headed))
+        while not task.done():
+            if stop.is_set():
+                task.cancel()
+                break
+            await asyncio.wait({task}, timeout=0.08)
+        try:
+            return await task
+        except asyncio.CancelledError:
+            raise InterruptedError from None
+
+
+class Tools:
+    def __init__(self, home, stop):
+        self.home = home
+        self.stop = stop
+        self.browser = Browser()
+        self.runner = asyncio.Runner()
+
+    def close(self):
+        try:
+            self.runner.run(self.browser.close())
+        finally:
+            self.runner.close()
+
+    def dispatch(self, name, args, settings, *, approved=False):
+        group = validate(name, args, settings)
+        if group != "read" and not approved:
+            raise ToolError("Approval required.")
+        check(self.stop)
+        if group == "browser":
+            return self.runner.run(
+                self.browser.run(name, args, settings["headed"], self.stop)
+            )
+        if group == "desktop":
+            return desktop(name, args, self.stop)
+        return local(self.home, name, args, self.stop), None
+
+
+if __name__ == "__main__":
+    params = json.loads(sys.stdin.buffer.read())
+    sys.stdout.buffer.write(
+        javascript(params["code"], params["input"]).encode()[:MAX_FILE]
+    )

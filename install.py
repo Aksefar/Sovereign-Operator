@@ -4,6 +4,7 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from shutil import which
 
 
 def main():
@@ -33,6 +34,8 @@ def main():
         [python, "-c", "from PySide6.QtWebEngineWidgets import QWebEngineView"],
         check=True,
     )
+    if not (os.getenv("SO_CHROMIUM") or which("chromium") or which("chromium-browser")):
+        subprocess.run([python, "-m", "playwright", "install", "chromium"], check=True)
     for src, dst in ((".env.example", ".env"), ("models.example.yaml", "models.yaml")):
         try:
             with Path(dst).open("xb") as target:
@@ -40,6 +43,7 @@ def main():
         except FileExistsError:
             print(f"Keeping existing {dst}")
     subprocess.run([python, "-m", "sovereign", "init"], check=True)
+    Path(".venv/operator-ready").touch()
     print("Ready. Start with", "start.bat" if windows else "./start.sh")
 
 

@@ -8,6 +8,21 @@ from datetime import datetime, timezone
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS settings(name TEXT PRIMARY KEY,value INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS preferences(name TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS conversations(
+ id INTEGER PRIMARY KEY, title TEXT NOT NULL, updated REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS messages(
+ id INTEGER PRIMARY KEY, conversation INTEGER NOT NULL REFERENCES conversations,
+ created REAL NOT NULL, role TEXT NOT NULL, body TEXT NOT NULL,
+ model TEXT, tool TEXT, arguments TEXT, image BLOB, active INTEGER DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS thread ON messages(conversation,id);
+CREATE TABLE IF NOT EXISTS requests(
+ action_id TEXT PRIMARY KEY, message INTEGER UNIQUE REFERENCES messages,
+ risk TEXT NOT NULL, state TEXT NOT NULL, digest TEXT UNIQUE, expires REAL NOT NULL,
+ decided REAL, via TEXT
+);
 CREATE TABLE IF NOT EXISTS scheduler(
  id INTEGER PRIMARY KEY CHECK(id=1), next_run REAL DEFAULT 0, failures INTEGER DEFAULT 0,
  heartbeat REAL, daemon_seen REAL, daemon_state TEXT DEFAULT 'unknown'

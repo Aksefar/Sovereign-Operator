@@ -1,2 +1,4 @@
 -r requirements.txt
 ruff==0.11.12
+quickjs-ng==0.18.0.2
+Pillow==11.3.0

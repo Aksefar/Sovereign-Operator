@@ -1,834 +1,685 @@
 "use strict";
+
 const $ = (selector) => document.querySelector(selector);
+const $$ = (selector) => [...document.querySelectorAll(selector)];
 const esc = (value) =>
   String(value ?? "").replace(
     /[&<>"']/g,
     (c) =>
-      ({
-        "&": "&amp;",
-        "<": "&lt;",
-        ">": "&gt;",
-        '"': "&quot;",
-        "'": "&#39;",
-      })[c],
+      ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[
+        c
+      ],
   );
-const icon = (name) => `<svg class="icon" aria-hidden="true"><use href="/icons.svg#${name}"/></svg>`;
-const fmt = (n) => Number(n).toLocaleString("en-US", { maximumFractionDigits: 1 });
-const utc = (ts) => new Date(ts * 1000).toISOString().slice(11, 19);
-const stamp = (ts) =>
-  ts ? new Date(ts * 1000).toISOString().slice(0, 19).replace("T", " ") + " UTC" : "Never";
-function ago(ts) {
-  if (!ts) return "No heartbeat";
-  const seconds = Math.max(0, Math.round(Date.now() / 1000 - ts));
-  return seconds < 60
-    ? `${seconds}s ago`
-    : seconds < 3600
-      ? `${Math.floor(seconds / 60)}m ago`
-      : `${Math.floor(seconds / 3600)}h ago`;
-}
-const pill = (text, color = "") => `<span class="pill ${color}">${esc(text)}</span>`;
-const empty = (text) => `<div class="empty">${icon("inbox")}<span>${esc(text)}</span></div>`;
-const link = (url, text) => `<a class="link" href="${url}">${text} ${icon("arrow-right")}</a>`;
-const btn = (action, text, symbol, cls = "", attrs = "") =>
-  `<button class="${cls}" data-action="${action}" ${attrs}>${symbol ? icon(symbol) : ""}${esc(text)}</button>`;
-const smallBtn = (action, title, symbol, attrs = "") =>
-  btn(action, "", symbol, "plain", `title="${title}" aria-label="${title}" ${attrs}`);
-const page = location.pathname;
-const pages = [
-  ["Operations"],
-  ["/", "Mission Control", "layout-dashboard"],
-  ["/activity", "Live Activity", "activity"],
-  ["/approvals", "Approval Gate", "shield-check"],
-  ["/brief", "What To Do Next", "compass"],
-  ["Execution"],
-  ["/tasks", "Task Board", "columns-3"],
-  ["/sessions", "Sessions", "history"],
-  ["/models", "Models & Usage", "cpu"],
-  ["Knowledge"],
-  ["/memory", "Memory", "brain-circuit"],
-  ["/workspace", "Workspace", "folder-open"],
-  ["System"],
-  ["/settings", "Settings", "settings"],
-];
-const current = { "/models/new": "/models", "/history": "/approvals" }[page] || page;
-const title = pages.find(([url]) => url === current)[1];
-$("#page").textContent = title;
-$("#host").textContent = location.host;
-document.title = `${title} · Sovereign Operator`;
-$("#nav").innerHTML = pages
-  .map(([url, name, symbol]) =>
-    name
-      ? `<a href="${url}" ${url === current ? 'aria-current="page"' : ""}>${icon(symbol)}${name}${url === "/approvals" ? '<b id="pending"></b>' : ""}</a>`
-      : `<h4>${url}</h4>`,
-  )
-  .join("");
-const endpoints = {
-  "/history": "approvals",
-  "/approvals": "approvals",
-  "/models": "models",
-  "/models/new": "models",
-  "/tasks": "tasks",
-  "/memory": "memory",
-  "/workspace": "memory",
-  "/settings": "settings",
+const icon = (name) =>
+  `<svg aria-hidden="true" class="icon"><use href="/icons.svg#${name}"/></svg>`;
+const token = $("meta[name=token]").content;
+const dialog = $("dialog");
+const system = matchMedia("(prefers-color-scheme: dark)");
+const mobile = matchMedia("(max-width:760px)");
+const providers = {
+  openai: "ChatGPT / OpenAI",
+  anthropic: "Claude / Anthropic",
+  ollama: "Ollama Local",
+  openai_compatible: "Custom OpenAI-Compatible",
 };
+const labels = {
+  read: "Read workspace files",
+  execution: "Writes, shell & scripts",
+  browser: "Browser automation",
+  headed: "Show browser window",
+  desktop: "Desktop control",
+  vision: "Share screenshots with models",
+};
+const actions = {
+  files: ["list", "read", "write"],
+  terminal: ["shell", "script"],
+  browser: ["browser.navigate"],
+  desktop: [
+    "desktop.capture",
+    "desktop.move",
+    "desktop.click",
+    "desktop.drag",
+    "desktop.scroll",
+    "desktop.type",
+    "desktop.hotkey",
+  ],
+};
+const numeric = (n) => Number(n).toLocaleString();
+const nav = $$("nav a");
 let state,
-  data,
-  paused = false,
+  thread,
+  view = location.pathname,
+  revision = 0,
   timer,
-  version = 0;
-const filter = { agent: "", severity: "", model: "" };
-const dialog = $("#detail");
-const token = $('meta[name="token"]').content;
-const runId = (id) => `#${String(id).padStart(4, "0")}`;
-function notify(text, bad = false) {
-  if (dialog.open && bad) {
-    let error = dialog.querySelector(".problem");
-    if (!error) {
-      error = document.createElement("p");
-      error.className = "problem";
-      error.setAttribute("role", "alert");
-      dialog.append(error);
-    }
-    error.textContent = text;
-    error.scrollIntoView({ block: "nearest" });
-    return;
-  }
-  clearTimeout(timer);
-  const el = $("#toast");
-  el.textContent = text;
-  el.hidden = false;
-  el.classList.toggle("bad", bad);
-  timer = setTimeout(() => (el.hidden = true), 4500);
-}
-async function request(path, form) {
-  const options = { headers: { Accept: "application/json" } };
-  if (form) {
-    options.method = "POST";
-    options.body = new URLSearchParams(form);
-    options.body.set("token", token);
-  }
-  const response = await fetch(path, options);
-  const result = await response.json().catch(() => ({ error: "Reload the page and retry." }));
-  if (!response.ok) throw new Error(result.error || "Request failed");
-  return result;
-}
-function heading(sub, buttons = "", name = title) {
-  return `<div class="heading"><div><h1>${name}</h1><p>${sub}</p></div><div class="buttons">${buttons}</div></div>`;
-}
-function panel(text, symbol, body, extra = "", cls = "") {
-  return `<section class="panel ${cls}"><div class="panel-head">${icon(symbol)}<h2>${text}</h2><span class="grow"></span>${extra}</div>${body}</section>`;
-}
-function metric(name, value, description, symbol, color) {
-  return `<article class="metric ${color}"><div class="line"><span>${name}</span><div class="badge">${icon(symbol)}</div></div>
-    <strong>${value}</strong><small>${description}</small></article>`;
-}
-function metrics() {
-  const { pending, usage, daemon_seen } = state.status;
-  const online = state.online;
-  return `<div class="metrics">
-    ${metric("Daemon status", online ? '<i class="dot"></i>Online' : "Offline", daemon_seen ? `Heartbeat <span id="beat">${ago(daemon_seen)}</span>` : "Scheduler stopped", "activity", online ? "green" : "red")}
-    ${metric("Runs today", fmt(usage.cycles), `Daily limit · ${fmt(state.max_cycles)}`, "layers", "violet")}
-    <a href="/approvals">${metric("Pending approvals", fmt(pending), pending ? "Awaiting your review" : "All caught up", "shield-check", "amber")}</a>
-    <a href="/models">${metric("Tokens today", usage.calls && usage.budget_debit && !usage.tokens ? "—" : fmt(usage.tokens), usage.budget_debit > usage.tokens ? `${fmt(usage.budget_debit - usage.tokens)} reserved separately` : `Reported · ${fmt(state.max_tokens)} cap`, "cpu", "blue")}</a>
-  </div>`;
-}
-const agents = {
-  Supervisor: ["workflow", "green"],
-  "Lead Hunter": ["search", "blue"],
-  "Research Analyst": ["chart-no-axes-combined", "violet"],
-  "Approval Gate": ["shield-check", "amber"],
-  "Portfolio Builder": ["code-xml", "blue"],
-  "Brief Synthesizer": ["compass", "green"],
-  "Outreach Drafter": ["pen-line", "pink"],
-  Operator: ["user", "green"],
-};
-const levelColor = { success: "green", warning: "amber", error: "red", info: "blue" };
-function feed(list, trace = false) {
-  return (
-    list
-      .map((e) => {
-        const [sym, color] = agents[e.agent] || ["activity", "blue"];
-        const model = e.model || (e.outcome === "skipped" ? "Local rules" : "");
-        const detail =
-          trace && e.reason
-            ? `<small>${esc(e.reason)}${usageLabel(e.tokens, e.debit)}</small>
-      ${e.chain.length ? `<small>Fallback via ${esc(e.chain.join(" → "))}</small>` : ""}`
-            : "";
-        const content = `<span class="badge ${color}">${icon(sym)}</span>
-      <span class="event-copy"><span class="event-title">${esc(e.agent)}
-      ${model ? pill(model) : ""}${e.severity !== "info" ? pill(e.severity, levelColor[e.severity]) : ""}</span>
-      <span class="message">${esc(e.message)}</span>${detail}</span>
-      <time title="${stamp(e.at)}">${utc(e.at)}</time>`;
-        return trace
-          ? `<div class="event">${content}</div>`
-          : `<button class="event" data-action="session" data-id="${e.run}" title="Open session ${runId(e.run)}">${content}</button>`;
-      })
-      .join("") || empty("No matching activity.")
-  );
-}
-function filtered() {
-  return state.activity.filter(
-    (e) =>
-      (!filter.agent || e.agent === filter.agent) &&
-      (!filter.severity || e.severity === filter.severity) &&
-      (!filter.model || ((e.model || "Local rules") === filter.model && e.outcome)),
-  );
-}
-function select(name, all, items) {
-  return `<select aria-label="${all}" data-filter="${name}"><option value="">${all}</option>${[
-    ...new Set(items.concat(filter[name]).filter(Boolean)),
+  toastTimer,
+  submitting = false;
+const initialModel = view === "/models/new";
+if (initialModel) view = "/models";
+$$("[data-icon]").forEach((node) => (node.outerHTML = icon(node.dataset.icon)));
+
+// An engraved planet. All linework inherits the theme's foreground color.
+function illustration() {
+  const rings = Array.from({ length: 24 }, (_, i) => {
+    const y = -40 * Math.cos(((i + 1) * Math.PI) / 25);
+    const x = Math.sqrt(1600 - y * y);
+    return `<path d="M ${-x} ${y} q ${x} ${x * 0.32} ${2 * x} 0"/>`;
+  }).join("");
+  const stars = [
+    [42, 37, 5],
+    [194, 106, 4],
+    [207, 45, 2.4],
+    [67, 114, 2.5],
+    [150, 12, 2],
+    [77, 21, 1.8],
   ]
     .map(
-      (item) =>
-        `<option ${filter[name] === item ? "selected" : ""} value="${esc(item)}">${esc(item)}</option>`,
-    )
-    .join("")}</select>`;
-}
-function stream(compact = false) {
-  const filters =
-    select("agent", "All agents", Object.keys(agents)) +
-    select("severity", "All severities", Object.keys(levelColor)) +
-    select("model", "All models", [
-      "Local rules",
-      ...state.models.map((m) => m.id),
-      ...state.activity.map((e) => e.model),
-    ]);
-  const controls =
-    `<span class="stream-state">${paused ? "Paused" : '<i class="dot"></i>Live'}</span><span class="divider"></span>` +
-    smallBtn("pause", paused ? "Resume activity" : "Pause activity", paused ? "play" : "pause") +
-    (compact
-      ? `<a class="plain" aria-label="Expand activity" href="/activity">${icon("maximize-2")}</a>`
-      : "");
-  return panel(
-    "Live activity",
-    "activity",
-    `<div class="filters">${filters}</div>
-    <div id="feed" class="${compact ? "compact" : ""}">${feed(filtered())}</div>`,
-    controls,
-    "activity",
-  );
-}
-function runs(compact = false) {
-  const records = state.runs.slice(0, compact ? 3 : 50);
-  const rows = records
-    .map((r) => {
-      const good = r.status === "ok",
-        running = r.status === "running";
-      const duration = r.ended ? `${Math.max(0, r.ended - r.started).toFixed(2)}s` : "Active";
-      return `<button class="run" data-action="session" data-id="${r.id}">
-      <span class="run-name">Run ${runId(r.id)}</span>
-      ${pill(good ? "Completed" : r.status, good ? "green" : running ? "blue" : "red")}
-      ${compact ? "" : `<span class="message">${esc(r.detail || "In progress")}</span>`}
-      <small>${duration}</small><time title="${stamp(r.started)}">${compact ? utc(r.started) : stamp(r.started)}</time>${icon("chevron-right")}</button>`;
-    })
-    .join("");
-  return panel(
-    compact ? "Recent runs" : "Run history",
-    "history",
-    rows || empty("No runs yet."),
-    compact ? link("/sessions", "View all") : "",
-    "recent",
-  );
-}
-function priorityMeta(p) {
-  return `<div class="meta">${p.minutes != null ? `<span>${icon("clock-3")}${fmt(p.minutes)} min</span>` : ""}
-    ${p.score != null ? `<span>${icon("chart-no-axes-combined")}${fmt(p.score)} pts/hr</span>` : ""}${pill(p.kind === "portfolio" ? "Portfolio" : "Income", p.kind === "portfolio" ? "violet" : "green")}</div>`;
-}
-function priorities() {
-  const rows = state.priorities
-    .slice(0, 3)
-    .map(
-      (p, i) => `<button class="priority" data-action="priority" data-id="${i}">
-    <b>0${i + 1}</b><span>${esc(p.title)}${priorityMeta(p)}</span>${icon("chevron-right")}</button>`,
+      ([x, y, r]) =>
+        `<path transform="translate(${x} ${y}) scale(${r})" d="M0 -1.5Q0 0 1.25 0Q0 0 0 1.5Q0 0 -1.25 0Q0 0 0 -1.5Z" fill="currentColor" stroke="none"/>`,
     )
     .join("");
-  return panel(
-    "What To Do Next",
-    "compass",
-    rows || empty("No pending directives."),
-    link("/brief", "Full brief"),
-    "next",
-  );
+  $("#art").innerHTML =
+    `<svg viewBox="0 0 240 136" fill="none" stroke="currentColor" aria-hidden="true">
+    ${stars}<g transform="translate(120 68) rotate(-23)">
+    <ellipse rx="104" ry="20" stroke-dasharray="2 4" opacity=".52"/>
+    <ellipse rx="88" ry="16"/>
+    <circle r="40" fill="var(--canvas)" stroke-width="1.35"/>
+    <g stroke-width=".85">${rings}</g>
+    <path d="M-91 0a91 19 0 0 0 182 0" stroke="var(--canvas)" stroke-width="7"/>
+    <path d="M-88 0a88 16 0 0 0 176 0M-91 0a91 19 0 0 0 182 0M-104 0a104 20 0 0 0 208 0" stroke-width="1.05"/>
+    <circle cx="-71" cy="-14" r="4" fill="var(--canvas)" stroke-width="1.5"/>
+    <circle cx="69" cy="14" r="3" fill="currentColor"/>
+    <circle cx="62" cy="-29" r="2" fill="currentColor"/>
+    </g></svg>`;
 }
-function briefItem(p, i) {
-  return `<article class="panel pad">
-    <small>PRIORITY ${i + 1} · ${esc(p.goal)}</small><h2>${esc(p.title)}</h2>${priorityMeta(p)}
-    <p class="lead">Review · ${esc(p.review.replaceAll("_", " "))}</p><p>${esc(p.note)}</p>
+illustration();
 
-    <p><b>Evidence</b> ${esc(p.evidence)}</p>
-    <div class="buttons">${link("/approvals#" + p.key, p.shortlisted ? "Shortlisted · Review actions" : "Review actions")}${link("/workspace#" + p.key, "View proof")}</div></article>`;
+function theme(choice) {
+  const dark =
+    choice === "system" || !choice ? system.matches : choice === "dark";
+  document.documentElement.dataset.theme = dark ? "dark" : "light";
+  const label = dark ? "Switch to light mode" : "Switch to dark mode";
+  $("#theme").setAttribute("aria-label", label);
+  $("#theme").title = label;
+  html($("#theme"), icon(dark ? "sun" : "moon"));
 }
+system.addEventListener("change", () => theme(state?.preferences.theme));
+theme();
 
-function modelSummary() {
-  const enabled = state.models.filter((m) => m.enabled);
-  const items = state.models
-    .slice(0, 4)
-    .map(
-      (m) => `<a href="/models" class="model-mini">
-    <span><b>${esc(m.id)}</b> ${pill(m.status === "ready" ? "eligible" : m.status, m.status === "ready" ? "green" : "")}</span>
-    <small>${esc(m.model_name)} · ${fmt(m.remaining)} left</small>
-    <progress max="${Math.max(1, m.daily_token_limit)}" value="${m.budget_debit}"></progress></a>`,
-    )
-    .join("");
-  return panel(
-    "Models",
-    "cpu",
-    items
-      ? `<div class="model-list">${items}</div>`
-      : `<div class="local-mode"><span class="badge green">${icon("server")}</span><div><b>Local processing</b><p>No models registered. Inference is off.</p></div></div>`,
-    (items ? link("/models", `${enabled.length} enabled`) : "") + btn("add-model", "Add Model", "plus"),
-    "model-summary",
-  );
+function html(node, markup) {
+  if (node._html !== markup) {
+    node.innerHTML = markup;
+    node._html = markup;
+  }
 }
-
-function overview() {
-  const busy = state.runs[0]?.status === "running";
-  const schedule = busy
-    ? "Cycle in progress"
-    : state.online && !state.has_sources
-      ? "Waiting for input"
-      : state.online
-        ? `Next cycle ${state.status.next_run > Date.now() / 1000 ? utc(state.status.next_run) + " UTC" : "due"}`
-        : "Manual mode";
-  return (
-    `<div class="hero">${heading(
-      `<span>${icon("clock-3")} ${schedule}</span>`,
-      btn("add-task", "New task", "plus") +
-        btn("run", busy ? "Running…" : "Run cycle", "play", "primary", busy ? "disabled" : ""),
-    )}</div>` +
-    metrics() +
-    `<div class="columns"><div class="stack">${stream(true)}${modelSummary()}</div><div class="stack">${priorities()}${runs(true)}</div></div>`
-  );
+function toast(text) {
+  $("#toast").textContent = text;
+  $("#toast").hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => ($("#toast").hidden = true), 3600);
 }
-
-function approvals() {
-  const history = page === "/history";
-  const actions = data.filter((a) => (history ? a.state !== "pending" : a.state === "pending"));
-  if (history) actions.sort((a, b) => b.decided - a.decided);
-  const cards = actions
-    .map((a) => {
-      const manual = a.tier === "HUMAN_ONLY";
-      return `<article class="panel pad action" data-key="${esc(a.finding)}">
-      <div class="line">${pill(a.tier, manual ? "amber" : "blue")}<code>${esc(a.action_id)}</code></div>
-      <h3>${esc(a.proposed_action)}</h3>
-      <div class="buttons">${pill(a.risk_level + " risk", manual ? "red" : "green")}${pill(a.reversible ? "Reversible" : "Irreversible")}</div>
-      <details><summary>Rationale &amp; source evidence</summary><p>${esc(a.rationale)}</p><p>${esc(a.source_evidence)}</p></details>
-      <p>${esc(a.recommended_decision)}</p>
-      ${
-        history
-          ? `<p>${pill(a.state, a.state === "approved" ? "green" : "red")} ${esc(a.outcome)} · ${stamp(a.decided)}</p>`
-          : `<div class="buttons">${btn("approve", manual ? "Approve handoff" : "Approve", "check", "primary", `data-id="${esc(a.action_id)}"`)}
-        ${btn("reject", "Reject", "x", "danger", `data-id="${esc(a.action_id)}"`)}</div>`
-      }
-    </article>`;
-    })
-    .join("");
-  return (
-    heading(
-      "Human-only approvals record a handoff. No messages, purchases or publications are executed.",
-      link(history ? "/approvals" : "/history", history ? "Pending review" : "Decision history"),
-      history ? "Decision history" : title,
-    ) + `<div class="grid">${cards || empty(history ? "No decisions yet." : "No pending approvals.")}</div>`
-  );
+function report(error) {
+  if (dialog.open && $("#error")) {
+    $("#error").textContent = error.message;
+  } else toast(error.message);
 }
-function tasks() {
-  const states = {
-    queued: "Queued",
-    running: "Running",
-    awaiting_approval: "Awaiting approval",
-    completed: "Completed",
-    failed: "Failed",
-  };
-  return (
-    heading(
-      "Select a run to inspect its session trace.",
-      link("/sessions", "Sessions") + btn("add-task", "New task", "plus", "primary"),
-    ) +
-    `<div class="board">${Object.entries(states)
-      .map(([id, label]) => {
-        const list = data.filter((t) => t.state === id);
-        return `<section class="lane ${id}"><h3>${label} ${pill(list.length)}</h3>${list
-          .map(
-            (t) => `
-        <article class="panel pad">${
-          t.run_id
-            ? `<small>RUN ${runId(t.run_id)}</small>
-        <button class="task-title" data-action="session" data-id="${t.run_id}">${esc(t.title)}</button>`
-            : `<h3>${esc(t.title)}</h3>`
-        }
-        ${id === "awaiting_approval" ? link("/approvals#" + t.key, "Review") : `<small>${ago(t.updated)}</small>`}</article>`,
-          )
-          .join("")}</section>`;
-      })
-      .join("")}</div>`
-  );
+async function request(path, data) {
+  const response = await fetch(path, {
+    headers: { Accept: "application/json" },
+    ...(data && {
+      method: "POST",
+      body: new URLSearchParams({ token, ...data }),
+    }),
+  });
+  const result = await response.json().catch(() => ({}));
+  if (!response.ok)
+    throw new Error(result.error || "Request failed. Reconnect and try again.");
+  return result;
 }
-
-function models() {
-  const cards = data.models
-    .map(
-      (m) => `<article class="panel pad">
-    <div class="line"><h2>${esc(m.id)}</h2>${pill(m.status === "ready" ? "eligible" : m.status, m.status === "ready" ? "green" : m.enabled ? "amber" : "")}</div>
-    <p>${esc(m.provider_label || m.provider)} · ${esc(m.model_name)}</p><small>${esc(m.base_url)}</small>
-    <p>${pill(m.capability_tier, "violet")} ${esc(m.strengths.join(", ") || "Generalist")}</p>
-    <div class="line"><b>${fmt(m.remaining)} left</b><small>${fmt(m.daily_token_limit)} daily</small></div>
-    <progress max="${Math.max(1, m.daily_token_limit)}" value="${m.budget_debit}"></progress>
-    <p>${m.prompt_tokens == null ? "No usage reported" : `Prompt ${fmt(m.prompt_tokens)} · Completion ${fmt(m.completion_tokens)}`} · Reserved ${fmt(m.budget_debit - (m.tokens_used ?? 0))}</p>
-    <p>RPM ${m.rpm}/${m.rpm_limit} · Priority ${m.priority} · Calls ${m.calls}</p>
-    ${m.last_error ? `<p>${esc(m.last_error)} · Retry after ${stamp(m.cooldown_until)}</p>` : ""}
-    <div class="buttons">${btn("toggle", m.enabled ? "Disable" : "Enable inference", "zap", "", `data-id="${esc(m.id)}" data-enable="${m.enabled ? "no" : "yes"}"`)}
-    ${btn("limits", "Edit limits", null, "", `data-id="${esc(m.id)}"`)}
-    ${btn("test", "Test connection", null, "", `data-id="${esc(m.id)}"`)}</div>
-    </article>`,
-    )
-    .join("");
-  const log = data.events
-    .map(
-      (e) => `<div class="trace">
-    <small>${stamp(e.created)} · ${esc(e.task_type)} · ${esc(e.complexity)}${usageLabel(e.tokens_used, e.budget_debit)}</small>
-    <p>${esc([...e.fallback_chain_used, e.chosen_model || "Local rules"].join(" → "))}</p>
-    ${pill(e.outcome, e.outcome === "failed" ? "red" : "")} ${esc(e.reason)}</div>`,
-    )
-    .join("");
-  return (
-    heading(
-      "Enabling inference authorizes data sharing and potentially billable calls.",
-      btn("add-model", "Add Model", "plus", "primary"),
-    ) +
-    `<div class="grid">${cards || empty("No registered models. Local rules are active.")}</div>` +
-    panel("Recent routing", "workflow", log || empty("No routing events yet."))
-  );
+async function refresh() {
+  clearTimeout(timer);
+  const current = ++revision;
+  try {
+    const next = await request(
+      "/operator/state" + (thread == null ? "" : "?thread=" + thread),
+    );
+    if (current !== revision) return;
+    state = next;
+    thread = next.thread;
+    $("#live").className = "online";
+    $("#live").textContent = "Connected";
+    render();
+  } catch (error) {
+    $("#live").className = "";
+    $("#live").textContent = "Disconnected";
+    if (!(error instanceof TypeError && error.message === "Failed to fetch"))
+      console.error(error);
+  } finally {
+    if (current === revision)
+      timer = setTimeout(refresh, state?.busy ? 200 : 2500);
+  }
 }
-function usageLabel(tokens, debit) {
-  if (tokens != null) return ` · ${fmt(tokens)} tokens`;
-  return debit ? ` · Usage unknown · ${fmt(debit)} reserved` : "";
-}
-const field = (label, name, value = "", type = "text", attributes = "") =>
-  `<label>${label}<input type="${type}" name="${name}" value="${esc(value)}" ${attributes}></label>`;
-const choice = (label, name, options) =>
-  `<label>${label}<select name="${name}" aria-label="${esc(label)}" required>${Object.entries(options)
-    .map(([v, o]) => `<option value="${v}">${o}</option>`)
-    .join("")}</select></label>`;
-const providers = {
-  ollama: "Ollama",
-  openai: "ChatGPT / OpenAI API",
-  anthropic: "Claude / Anthropic API",
-  openai_compatible: "Custom / OpenAI-compatible",
-};
-const defaults = {
-  ollama: "http://127.0.0.1:11434",
-  openai: "https://api.openai.com/v1",
-  anthropic: "https://api.anthropic.com/v1",
-  openai_compatible: "",
-};
-function limitFields(m) {
-  return `${field("Daily token limit", "daily_token_limit", m.daily_token_limit, "number", "min=0 max=1000000000 required")}
-          ${field("Requests per minute", "rpm_limit", m.rpm_limit, "number", "min=1 max=100000 required")}`;
-}
-function editLimits(m) {
-  inspect(
-    "Edit limits · " + m.id,
-    `<form class="pad" action="/models/limits" method="post">
-  <input type="hidden" name="id" value="${esc(m.id)}">
-  <div class="fields">${limitFields(m)}</div>
-  <p>Workspace overrides apply immediately. Usage resets at midnight UTC.</p>
-  <button class="primary" type="submit">Save limits</button></form>`,
-  );
-}
-function addModel() {
-  inspect(
-    "Add Model",
-    `
-    <form class="pad" action="/models/add" method="post" autocomplete="off">
-    <div class="fields">
-    ${choice("Provider", "provider", providers)}
-    ${field("Registry ID", "id", "", "text", 'required maxlength=64 pattern="[a-zA-Z0-9][a-zA-Z0-9_.\\-]*"')}
-    ${field("Base URL", "base_url", defaults.ollama, "url", "required")}
-    ${field("Provider label (optional)", "provider_label", "", "text", "maxlength=80")}
-    </div>
-    <div id="login" hidden><p>OpenAI API calls require an API key. A ChatGPT subscription covers supported CLI sessions separately.</p>
-      <button type="button" data-action="cli">Check Codex sign-in</button><span id="cli-status"></span></div>
-    <div class="fields">
-    ${field("API key", "api_key", "", "password", 'autocomplete="new-password" maxlength=4096')}
-    ${field("Or environment variable", "api_key_env", "", "text", 'pattern="[A-Za-z_][A-Za-z0-9_]*"')}
-    </div>
-    <p id="credential-note"></p>
-    <div class="lookup">${field("Model name or custom ID", "model_name", "", "text", 'required maxlength=256 list="catalog"')}
-    <datalist id="catalog"></datalist>
-    <button type="button" data-action="catalog">Load models</button></div>
-    <small id="lookup-status" role="status"></small>
-    <div class="fields">
-    ${choice("Capability tier", "capability_tier", { fast: "Fast", balanced: "Balanced", frontier: "Frontier" })}
-    ${field("Priority", "priority", 0, "number", "required min=-100000 max=100000")}
-    ${limitFields({ daily_token_limit: 32000, rpm_limit: 30 })}
-    </div>
-    <fieldset><legend>Strengths</legend><div class="buttons">${["classification", "research", "coding", "reasoning", "drafting"].map((s) => `<label class="inline"><input name="strengths" type="checkbox" value="${s}">${s}</label>`).join("")}</div></fieldset>
-    <label class="inline"><input name="enabled" type="checkbox" value="yes"> Enable inference and authorize sharing task data and using tokens</label>
-    <button class="primary" type="submit">Register model</button></form>`,
-  );
-  providerOptions(dialog.querySelector("form"));
-}
-function providerOptions(form) {
-  const provider = form.elements.provider.value;
-  form.elements.base_url.value = defaults[provider];
-  form.elements.api_key.value = "";
-  form.elements.api_key_env.value = "";
-  form.elements.model_name.value = "";
-  $("#catalog").replaceChildren();
-  $("#lookup-status").textContent = "";
-  $("#login").hidden = provider !== "openai";
-  const env = { openai: "OPENAI_API_KEY", anthropic: "ANTHROPIC_API_KEY" }[provider];
-  $("#credential-note").textContent =
-    (env ? `Default credential is ${env}. ` : "Keys are optional for local servers. ") +
-    "Pasted keys are saved in your private .env. For a custom variable, pin its destination with NAME_BASE_URL.";
-}
-function addTask() {
-  inspect(
-    "New task",
-    `<form class="pad" method="post" action="/api/tasks">
-  <div class="fields">${field("Goal", "goal", "", "text", "required maxlength=240")}${field("Task title", "title", "", "text", "required maxlength=240")}</div>
-  <label>Evidence or source<textarea name="evidence" required maxlength="1200" rows="3"></textarea></label>
-  <label>Requested next step<textarea name="step" required maxlength="500" rows="2"></textarea></label>
-  <div class="fields">${choice("Category", "kind", { income: "Income", portfolio: "Portfolio" })}
-    ${choice("Approval scope", "action", { "": "Select an action", shortlist: "Private shortlist", stage: "Stage a private draft", message: "Message · manual", publish: "Publish · manual", spend: "Spending · manual", order: "Order · manual", production: "Production · manual", account: "Account change · manual", external_write: "External write · manual" })}</div>
-  <details><summary>Optional estimates for ranking</summary><div class="fields">
-    ${field("Minutes", "minutes", "", "number", "min=1 max=100000")}
-    ${field("Portfolio points (0–5)", "points", "", "number", "min=0 max=5 step=any")}
-    ${field("Payoff ($)", "payoff", "", "number", "min=0 max=1000000 step=any")}
-    ${field("Probability (0–1)", "chance", "", "number", "min=0 max=1 step=any")}
-  </div></details>
-  <p>Processed on the next cycle. Enabled models may receive task details. External actions always require manual execution.</p>
-  <button class="primary" type="submit">Queue task</button></form>`,
-  );
-}
-
-function memory() {
-  const files = page === "/workspace";
-  return (
-    heading(
-      files
-        ? "Local evidence checks, tests and measured runtimes."
-        : "Stored findings, evidence and private drafts.",
-    ) +
-    `<div class="grid">${
-      data
-        .map(
-          (item) => `<article class="panel pad" data-key="${item.key}">
-    <small>RUN ${runId(item.run_id)} · ${stamp(item.created)}</small><h2>${esc(item.lead.title)}</h2>
-    ${
-      files
-        ? `<p><code>${esc(item.proof)}</code></p>` +
-          item.files
-            .map((name) =>
-              btn("file", name, "file-code-2", "file", `data-id="${item.key}" data-name="${esc(name)}"`),
-            )
-            .join("")
-        : `<p>${esc(item.note)}</p><details><summary>Evidence &amp; draft</summary><p>${esc(item.lead.evidence)}</p><p>${esc(item.draft)}</p></details>${link("/workspace#" + item.key, "Inspect proof")}`
-    }
-    </article>`,
-        )
-        .join("") || empty("No findings yet.")
-    }</div>`
-  );
-}
-function settings() {
-  const labels = {
-    interval: "Cycle interval (seconds)",
-    max_new_per_cycle: "New findings per cycle",
-    max_cycles_per_day: "Daily cycles",
-    max_calls_per_day: "Daily inference calls",
-    max_tokens_per_day: "Daily token budget",
-    output_tokens: "Maximum output tokens",
-    timeout: "Request timeout (seconds)",
-    point_value: "Portfolio point weight",
-  };
-  return (
-    heading("Workspace limits apply at the next cycle. Environment changes require a restart.") +
-    `<form class="panel pad" action="/api/settings" method="post"><h2>Scheduler &amp; limits</h2><div class="fields">
-      ${Object.entries(data.values)
-        .map(([k, v]) =>
-          field(labels[k], k, v, "number", `required min="${data.bounds[k][0]}" max="${data.bounds[k][1]}"`),
-        )
-        .join("")}
-    </div><button class="primary">Save settings</button></form>
-    <div class="grid"><form class="panel pad" action="/api/environment" method="post"><h2>Environment</h2>
-    ${field("Dashboard port in .env", "SO_PORT", data.port, "number", "required min=1024 max=65535")}
-    <p>Adjusts SO_PORT for the next launch. Explicit flags and shell variables take precedence.</p>
-    <button>Save port</button></form>
-    <article class="panel pad"><h2>Provider credentials</h2><p>Manage secret values in your shell or private .env file.</p>
-    ${Object.entries(data.credentials)
-      .map(
-        ([k, v]) =>
-          `<p class="line"><code>${esc(k)}</code>${pill(v ? "••••••••" : "Not set", v ? "green" : "")}</p>`,
-      )
-      .join("")}
-    </article></div><article class="panel pad"><h2>Goals &amp; sources</h2>
-    <p>Local leads · ${data.board ? "Greenhouse " + esc(data.board) : "Board disabled"}</p>
-    ${data.goals.map((g) => `<p>${esc(g.name)} · ${esc(g.keywords.join(", ") || "Direct input")}</p>`).join("")}</article>`
-  );
+function go(path, push = true) {
+  view = path;
+  if (push && location.pathname !== path) history.pushState({}, "", path);
+  if (mobile.matches) document.body.classList.remove("compact");
+  if (state) render();
+  $("#view").scrollTop = 0;
 }
 function render() {
-  switch (page) {
-    case "/":
-      return overview();
-    case "/activity":
-      return heading("Latest 100 events · Times in UTC") + stream();
-    case "/tasks":
-      return tasks();
-    case "/sessions":
-      return heading("Select a run for agent steps and model decisions.") + runs();
-    case "/approvals":
-    case "/history":
-      return approvals();
-    case "/brief":
-      return (
-        heading(
-          "Estimates only. Verify legality, consent, eligibility and source permissions before acting.",
-          link("/approvals", "Review actions"),
-        ) +
-        `<div class="stack">${state.priorities.map(briefItem).join("") || empty("No active candidates.")}</div>`
-      );
-    case "/models":
-    case "/models/new":
-      return models();
-    case "/memory":
-    case "/workspace":
-      return memory();
-    case "/settings":
-      return settings();
+  const {
+    pending,
+    legacy,
+    preferences: p,
+    models,
+    threads,
+    messages,
+    busy,
+  } = state;
+  theme(p.theme);
+  for (const a of nav) {
+    const active = a.pathname === view;
+    a.classList.toggle("current", active);
+    if (active) $("h1").textContent = a.dataset.view;
   }
+  $("#count").textContent = pending.length + legacy.length || "";
+  $("#stop").classList.toggle("running", !!busy);
+  html(
+    $("#history"),
+    threads
+      .map(
+        (t) =>
+          `<button data-thread="${t.id}" class="plain ${thread === t.id && view === "/" ? "current" : ""}">${esc(t.title)}</button>`,
+      )
+      .join("") || "<p>No chats yet</p>",
+  );
+  $("#chat").hidden = view !== "/";
+  $("#view").hidden = view === "/";
+  if (view !== "/") {
+    const content =
+      view === "/models"
+        ? modelView()
+        : view === "/settings"
+          ? settingsView()
+          : approvalView();
+    html($("#view"), `<div class="page">${content}</div>`);
+    return;
+  }
+  const enabled = models.filter((m) => m.enabled);
+  const ready = enabled.length > 0;
+  $("#welcome").hidden = messages.length > 0;
+  $("#welcome button").hidden = ready;
+  $("#subtitle").textContent = ready
+    ? "Ask a question, plan a task, or work on your computer."
+    : "Add a model to start chatting, or use a local tool below.";
+  const routing = $("#routing");
+  routing.dataset.action = ready || models.length ? "models" : "add-model";
+  const route =
+    enabled.length > 1
+      ? "Auto routing"
+      : enabled.length
+        ? enabled[0].model_name
+        : "No model";
+  html(
+    routing,
+    icon("layers") + `<span>${esc(route)}</span>` + icon("chevron-down"),
+  );
+  html(
+    $("#permission"),
+    icon("shield-check") +
+      (p.browser || p.desktop || p.execution
+        ? "Ask first"
+        : p.read
+          ? "Read only"
+          : "Chat only"),
+  );
+  $("#send").disabled = !!busy || !$("#prompt").value.trim();
+  const scroll = $("#scroll");
+  const near =
+    scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 110;
+  const log = $("#messages");
+  const changed = log.dataset.thread !== String(thread);
+  if (changed) log.replaceChildren();
+  log.dataset.thread = thread;
+  for (const [index, m] of messages.entries()) {
+    let item = log.children[index];
+    if (!item) item = log.appendChild(document.createElement("article"));
+    item.className = "message " + m.role;
+    html(item, bubble(m));
+  }
+  if (changed || near) scroll.scrollTop = scroll.scrollHeight;
+}
+function decisions(id, old = false) {
+  return `<footer><button data-decision="reject" data-id="${esc(id)}" data-legacy="${old}">Reject</button>
+    <button class="primary" data-decision="approve" data-id="${esc(id)}" data-legacy="${old}">Approve</button></footer>`;
+}
+function args(text) {
+  return `<pre>${esc(JSON.stringify(JSON.parse(text), null, 2))}</pre>`;
+}
+function bubble(m) {
+  if (m.role === "tool")
+    return `<div class="inline">${icon("terminal")}<b>${esc(m.tool)}</b><small>${esc(m.state || m.model)}${m.via ? " · " + esc(m.via) : ""}</small></div>
+    ${args(m.arguments)}<div class="output">${esc(m.body)}</div>
+    ${m.screenshot ? `<img src="/operator/image/${m.id}" data-image="${m.id}" alt="Screenshot after ${esc(m.tool)}">` : ""}
+    ${m.state === "pending" ? `<small>${esc(m.risk)}</small>${decisions(m.action_id)}` : ""}`;
+  if (m.role !== "assistant") return esc(m.body);
+  return `<div class="byline"><img src="/logo.svg" width="18" alt="">Operator<small>${esc(m.model)}</small></div><div class="content">${esc(m.body || "Thinking…").replace(/```\w*\n([\s\S]*?)```/g, "<pre>$1</pre>")}</div>`;
+}
+function approvalView() {
+  const cards = state.pending.map(
+    (r) => `<article class="approval"><h3>${esc(r.tool)}</h3>
+    <small>${esc(r.action_id)} · Expires ${new Date(1000 * r.expires).toLocaleTimeString()}</small>
+    ${args(r.arguments)}<p>${esc(r.risk)}</p>${decisions(r.action_id)}</article>`,
+  );
+  for (const a of state.legacy)
+    cards.push(`<article class="approval"><h3>${esc(a.proposed_action)}</h3>
+    <small>${esc(a.risk_level)} risk · ${esc(a.tier)}</small><p>${esc(a.source_evidence)}</p><p>${esc(a.recommended_decision)}</p>${decisions(a.action_id, true)}</article>`);
+  return cards.length
+    ? `<h2>Pending approvals</h2>${cards.join("")}`
+    : `<div class="empty">${icon("shield-check")}<h3>No pending approvals</h3><p>Actions that need your permission will appear here.</p></div>`;
+}
+function toggle(key, name, on) {
+  return `<button type="button" class="switch" role="switch" aria-label="${esc(name)}" aria-checked="${!!on}" data-toggle="${esc(key)}"></button>`;
+}
+function modelView() {
+  const { models } = state;
+  const add = `<button class="primary" data-action="add-model">${icon("plus")}Add Model</button>`;
+  return (
+    `<div class="heading"><h2>Models</h2>${add}</div><p>Simple requests favor fast models. Reasoning and computer use favor higher tiers.</p>` +
+    (models.length
+      ? `<h3 class="group">Configured models</h3>` +
+        models
+          .map(
+            (m) => `<div class="row">
+      <div><strong>${esc(m.model_name)}</strong>
+      <small>${esc(m.provider_label || providers[m.provider])} · ${esc(m.capability_tier)} · ${esc(m.status.replaceAll("_", " "))}</small>
+      <small>${m.tokens_used === null ? "Usage unreported" : numeric(m.tokens_used) + " tokens today"} · ${numeric(m.remaining)} left ${m.last_error ? " · " + esc(m.last_error) : ""}</small></div>
+      <button data-test="${esc(m.id)}">Test connection</button><button data-limits="${esc(m.id)}">Edit limits</button>${toggle("model:" + m.id, m.model_name, m.enabled)}</div>`,
+          )
+          .join("")
+      : `<div class="empty">${icon("layers")}<h3>No models connected</h3><p>Connect an API provider or detect installed Ollama models.</p></div>`)
+  );
+}
+function settingsView() {
+  const p = state.preferences;
+  const help = {
+    read: "Read and list files without approval in " + state.workspace,
+    execution:
+      "Approve each write, scoped command or sandboxed JavaScript expression.",
+    browser: "Approve each web action in a temporary Chromium session.",
+    headed: "Keep the automated browser visible during a task.",
+    desktop:
+      "Approve screen capture, mouse and keyboard actions. Input starts after 3 seconds.",
+    vision:
+      "Include the last screenshot in the next model request, including failover.",
+  };
+  return `<h2>Settings</h2><h3 class="group">Appearance</h3><div class="row"><strong>Theme</strong><span class="grow"></span>
+    <div class="segments">${["system", "light", "dark"].map((k) => `<button data-theme-choice="${k}" class="${p.theme === k ? "selected" : ""}">${k[0].toUpperCase() + k.slice(1)}</button>`).join("")}</div></div>
+    <h3 class="group">Computer use</h3><p>Tool text returns to enabled models during chat. Stop a turn with Ctrl + Shift + F12.</p>
+    ${Object.keys(labels)
+      .map(
+        (k) =>
+          `<div class="row"><div><strong>${labels[k]}</strong><small>${esc(help[k])}</small></div>${toggle(k, labels[k], p[k])}</div>`,
+      )
+      .join("")}
+    <h3 class="group">Phone approvals</h3>${["email", "sms"]
+      .map((channel) => {
+        const c = state.phone[channel];
+        return `<div class="row"><div><strong>${channel === "sms" ? "SMS · Twilio" : "Email · SMTP & IMAP"}</strong>
+      <small>${c.ready ? "Ready" : "Not configured"}${c.tested ? " · Last tested " + new Date(c.tested * 1000).toLocaleString() : ""}</small>
+      ${c.error ? `<small class="error">${esc(c.error)}</small>` : ""}</div><button data-alert="${channel}" ${c.ready ? "" : "disabled"}>Send Test Alert</button><button data-phone="${channel}">${c.ready ? "Edit" : "Configure"}</button></div>`;
+      })
+      .join("")}`;
 }
 
-let previous = "";
-function tick() {
-  $("#clock").textContent = utc(Date.now() / 1000) + " UTC";
-  if ($("#beat") && state) $("#beat").textContent = ago(state.status.daemon_seen);
+function input(
+  name,
+  label,
+  value = "",
+  type = "text",
+  attributes = "required",
+) {
+  return `<label>${esc(label)}<input name="${name}" type="${type}" value="${esc(value)}" ${attributes} autocomplete="off"></label>`;
 }
-function redraw() {
-  const old = $("#feed")?.scrollTop || 0;
-  $("#view").innerHTML = render();
-  if ($("#feed")) $("#feed").scrollTop = old;
-}
-async function refresh(force = false) {
-  if (paused && !force) return;
-  const nonce = ++version;
-  const endpoint = endpoints[page];
-  try {
-    const [snapshot, extra] = await Promise.all([
-      request("/api/state"),
-      endpoint ? request("/api/" + endpoint) : null,
-    ]);
-    if (nonce !== version) return;
-    const first = !state;
-    state = snapshot;
-    data = extra;
-    $("#pending").textContent = state.status.pending || "";
-    $(".bell").classList.toggle("marked", !!state.status.pending);
-    $("#live").innerHTML = '<i class="dot"></i>Connected';
-    $("#live").classList.remove("bad");
-    const signature = JSON.stringify([
-      state.runs,
-      state.status.pending,
-      state.status.usage,
-      state.online,
-      state.has_sources,
-      state.max_tokens,
-      state.max_cycles,
-      state.activity,
-      state.priorities,
-      state.models,
-      state.interval,
-      extra,
-    ]);
-    if (
-      first ||
-      force ||
-      (signature !== previous && !document.activeElement?.matches("select,input") && page !== "/settings")
-    ) {
-      redraw();
-      previous = signature;
-      if (first && page === "/models/new") {
-        history.replaceState(null, "", "/models");
-        addModel();
-      }
-      if (first && location.hash) {
-        const target = [...document.querySelectorAll("[data-key]")].find(
-          (el) => el.dataset.key === location.hash.slice(1),
-        );
-        if (target) {
-          target.classList.add("focused");
-          target.scrollIntoView({ block: "center" });
-        }
-      }
+function form(title, content, submit, button = "Save") {
+  dialog.className = "";
+  dialog.innerHTML = `<form><h2 id="dialog-title">${esc(title)}</h2>${content}<p role="alert" class="error" id="error"></p>
+    <footer><button type="button" data-action="cancel">Cancel</button><button type="submit" class="primary">${button}</button></footer></form>`;
+  const form = $("dialog form");
+  form.onsubmit = async (event) => {
+    event.preventDefault();
+    const save = form.querySelector("[type=submit]");
+    save.disabled = true;
+    $("#error").textContent = "";
+    try {
+      const data = Object.fromEntries(new FormData(form));
+      const done = await submit(data);
+      if (form.isConnected && done !== false) dialog.close();
+      await refresh();
+    } catch (error) {
+      if (form.isConnected) report(error);
+    } finally {
+      save.disabled = false;
     }
-    tick();
-  } catch (error) {
-    $("#live").classList.add("bad");
-    $("#live").textContent = "Disconnected";
-    if (!previous) $("#view").textContent = error.message;
-    if (force) notify(error.message, true);
-  }
-}
-function inspect(name, body) {
-  dialog.innerHTML = `<div class="panel-head"><h2>${esc(name)}</h2><span class="grow"></span>${smallBtn("close", "Close", "x")}</div>${body}`;
+  };
   if (!dialog.open) dialog.showModal();
-  dialog.scrollTop = 0;
 }
-document.addEventListener("change", (event) => {
-  if (event.target.name === "provider") providerOptions(event.target.form);
-  const name = event.target.dataset.filter;
-  if (name) {
-    filter[name] = event.target.value;
-    $("#feed").innerHTML = feed(filtered());
-    $("#feed").scrollTop = 0;
-  }
+let backdrop = false;
+function outside(e) {
+  const r = dialog.getBoundingClientRect();
+  return (
+    e.target === dialog &&
+    (e.clientX < r.left ||
+      e.clientX > r.right ||
+      e.clientY < r.top ||
+      e.clientY > r.bottom)
+  );
+}
+dialog.addEventListener(
+  "pointerdown",
+  (e) =>
+    (backdrop =
+      outside(e) && !document.activeElement.matches("input,textarea,select")),
+);
+dialog.addEventListener("click", (e) => {
+  if (backdrop && outside(e)) dialog.close();
+  backdrop = false;
 });
-document.addEventListener("click", async (event) => {
-  const button = event.target.closest("[data-action]");
-  if (!button) return;
-  const { action, id, enable, name } = button.dataset;
-  button.disabled = true;
-  try {
-    switch (action) {
-      case "menu":
-        document.body.classList.toggle(matchMedia("(max-width: 860px)").matches ? "opened" : "collapsed");
-        return;
-      case "close":
-        dialog.close();
-        return;
-      case "pause":
-        paused = !paused;
-        redraw();
-        if (!paused) await refresh(true);
-        return;
-      case "session":
-        inspect(`Session ${runId(id)}`, feed(await request("/api/sessions/" + id), true));
-        return;
-      case "priority":
-        inspect("What To Do Next", briefItem(state.priorities[id], Number(id)));
-        return;
-      case "file": {
-        const file = await request(`/api/artifacts/${id}/${encodeURIComponent(name)}`);
-        inspect(file.name, `<pre>${esc(file.content)}</pre>`);
-        return;
-      }
+dialog.addEventListener("close", () => {
+  if (!dialog.open) dialog.replaceChildren();
+});
 
-      case "add-model":
-        addModel();
-        return;
-      case "add-task":
-        addTask();
-        return;
-      case "limits":
-        editLimits(data.models.find((m) => m.id === id));
-        return;
-      case "test": {
-        button.textContent = "Checking…";
-        try {
-          const result = await request("/models/test", { id });
-          notify(
-            `${id} · ${result.available ? "Available in provider catalog" : "Endpoint reached, model absent from catalog"}`,
-            !result.available,
-          );
-        } catch (error) {
-          notify(id + " · " + error.message, true);
-        } finally {
-          button.textContent = "Test connection";
-        }
+function addModel(provider = "openai") {
+  const local = provider === "ollama",
+    custom = provider === "openai_compatible";
+  const preset = Object.entries(providers)
+    .map(
+      ([k, name]) =>
+        `<button type="button" data-provider="${k}" aria-pressed="${k === provider}" class="${k === provider ? "selected" : ""}">${name}</button>`,
+    )
+    .join("");
+  const names = { openai: "gpt-4.1", anthropic: "claude-sonnet-4-6" };
+  form(
+    "Add Model",
+    `<div class="presets">${preset}</div>
+    ${local ? `<button id="discover" type="button" data-action="detect">${icon("refresh-cw")}Auto-Detect Local Ollama Models</button><p>Import and enable all installed models, or enter one name below.</p>` : ""}
+    ${custom ? input("base_url", "Base URL", "", "url") : ""}
+    ${local ? "" : input("api_key", custom ? "API key (optional)" : "API key", "", "password", "")}
+    ${input("model_name", "Model name", names[provider])}
+    <label>Routing tier<select name="capability_tier">${["fast", "balanced", "frontier"].map((t) => `<option value="${t}" ${t === (local ? "fast" : "frontier") ? "selected" : ""}>${t[0].toUpperCase() + t.slice(1)}</option>`).join("")}</select></label>
+    <p>Saving enables this model for chat and failover. ${local ? "Ollama must be running on localhost:11434." : "Requests may incur charges. Keys stay in your local .env file."}</p>`,
+    async (data) => {
+      const result = await request("/operator/model", { provider, ...data });
+      if (!result.added.length)
+        throw new Error("Already configured. Check Models to enable it.");
+      toast("Model added");
+    },
+  );
+}
+function editLimits(id) {
+  const m = state.models.find((item) => item.id === id);
+  form(
+    "Edit limits",
+    input(
+      "daily_token_limit",
+      "Daily token limit",
+      m.daily_token_limit,
+      "number",
+      'min="0" required',
+    ) +
+      input(
+        "rpm_limit",
+        "Requests per minute",
+        m.rpm_limit,
+        "number",
+        'min="1" required',
+      ),
+    (data) => request("/models/limits", { ...data, id }),
+    "Save limits",
+  );
+}
+function phone(channel) {
+  const c = state.phone[channel],
+    sms = channel === "sms";
+  const fields = sms
+    ? input("sid", "Account SID", c.sid) +
+      input("number", "Twilio number (E.164)", c.number, "tel") +
+      input("recipient", "Your mobile number (E.164)", c.recipient, "tel")
+    : ["smtp", "imap"]
+        .map(
+          (key) =>
+            `<div class="columns">${input(key, key.toUpperCase() + " host", c[key])}${input(key + "_port", "Port", c[key + "_port"] || (key === "smtp" ? 465 : 993), "number")}</div>`,
+        )
+        .join("") +
+      input("account", "Mailbox address", c.account, "email") +
+      input("recipient", "Your reply address", c.recipient, "email");
+  form(
+    sms ? "SMS approvals" : "Email approvals",
+    fields +
+      input(
+        "secret",
+        sms ? "Auth token" : "App password",
+        "",
+        "password",
+        c.ready ? "" : "required",
+      ) +
+      `<p>${c.ready ? "Re-enter credentials if you change any field. " : ""}Replies are checked every 10 seconds during a pending approval. Protect your phone and inbox.</p>
+    ${c.ready ? `<button type="button" data-disconnect="${channel}">Disconnect</button>` : ""}`,
+    (data) => request("/operator/phone", { channel, ...data }),
+  );
+}
+function quick(group, selected = actions[group][0]) {
+  const [capability, schema] = state.tools[selected];
+  const choices = actions[group]
+    .map(
+      (k) =>
+        `<option ${k === selected ? "selected" : ""} value="${k}">${k.split(".").at(-1)}</option>`,
+    )
+    .join("");
+  const fields = Object.entries(schema)
+    .map(([key, kind]) => {
+      const title = key[0].toUpperCase() + key.slice(1);
+      if (kind.includes("|"))
+        return `<label>${title}<select name="${key}">${kind
+          .split("|")
+          .map((k) => `<option>${k}</option>`)
+          .join("")}</select></label>`;
+      if (["text", "input", "code"].includes(key))
+        return `<label>${key === "code" ? "JavaScript expression" : title}<textarea rows="3" name="${key}" ${key === "code" ? "required" : ""}></textarea></label>`;
+      return input(
+        key,
+        key === "path" ? "File name" : title,
+        "",
+        kind === "integer" ? "number" : key === "url" ? "url" : "text",
+        selected === "shell" ? "" : "required",
+      );
+    })
+    .join("");
+  const enabled = state.preferences[capability];
+  const help = {
+    files: state.workspace,
+    terminal:
+      selected === "script"
+        ? "The expression receives input as a string. No network or file access."
+        : "Use a workspace file for commands other than pwd and ls.",
+    desktop:
+      "Desktop input starts 3 seconds after approval. Switch focus to the target app.",
+    browser:
+      "Open an address and capture its text and screenshot. Use chat for multi-step browsing.",
+  };
+  form(
+    group[0].toUpperCase() + group.slice(1),
+    `<label>Action<select id="tool" name="tool">${choices}</select></label>
+    ${enabled ? fields + `<p>${esc(help[group])}</p>` : `<p>Enable “${labels[capability]}” in Settings to use this action.</p>`}`,
+    async (data) => {
+      if (!enabled) {
+        go("/settings");
         return;
       }
-      case "cli": {
-        const status = $("#cli-status");
-        status.textContent = "Checking…";
-        status.textContent = (await request("/models/cli-status", {})).status;
-        return;
-      }
-      case "catalog": {
-        const form = button.form,
-          fields = new FormData(form);
-        if (!form.elements.base_url.reportValidity()) return;
-        if (fields.get("api_key") && fields.get("api_key_env"))
-          throw new Error("Choose one credential source.");
-        const list = $("#catalog"),
-          status = $("#lookup-status");
-        list.replaceChildren();
-        status.textContent = "Reading provider catalog…";
-        const query = Object.fromEntries(
-          ["provider", "base_url", "api_key", "api_key_env"].map((k) => [k, fields.get(k)]),
-        );
-        try {
-          const { names } = await request("/models/catalog", query);
-          if (form.elements.base_url.value !== query.base_url) return;
-          for (const name of names) list.append(new Option(name, name));
-          status.textContent = `${names.length} models returned. Select a model or type an ID.`;
-          form.elements.model_name.focus();
-        } catch {
-          status.textContent =
-            "Catalog unavailable. Check the URL and credential, or enter a model ID manually.";
-        }
-        return;
-      }
-      case "toggle":
-        await request("/models/toggle", { id, enabled: enable });
-        notify(`Model ${enable === "yes" ? "enabled" : "disabled"}`);
-        break;
-      case "run": {
-        const result = await request("/api/run", {});
-        paused = false;
-        notify(`Run ${runId(result.run_id)} started`);
-        break;
-      }
-      case "approve":
-      case "reject":
-        await request("/decide", { id, decision: action });
-        notify(action === "approve" ? "Approval recorded locally" : "Rejected");
-        break;
-    }
-    await refresh(true);
+      const { tool, ...args } = data;
+      for (const k in args)
+        if (schema[k] === "integer") args[k] = Number(args[k]);
+      await send({ tool, arguments: JSON.stringify(args) });
+    },
+    enabled
+      ? capability === "read"
+        ? "Run"
+        : "Request approval"
+      : "Open Settings",
+  );
+  $("#tool").onchange = (e) => quick(group, e.target.value);
+}
+async function send(data) {
+  if (submitting || state.busy) throw new Error("A turn is already running.");
+  submitting = true;
+  try {
+    const result = await request("/operator/chat", { thread, ...data });
+    thread = result.thread;
+    if (data.prompt) $("#prompt").value = "";
+    await refresh();
+    $("#scroll").scrollTop = $("#scroll").scrollHeight;
+  } finally {
+    submitting = false;
+  }
+}
+$("#composer").onsubmit = async (e) => {
+  e.preventDefault();
+  const prompt = $("#prompt").value.trim();
+  if (!prompt || !state || state.busy || submitting) return;
+  if (!state.models.some((m) => m.enabled))
+    return state.models.length ? go("/models") : addModel();
+  try {
+    await send({ prompt });
   } catch (error) {
-    notify(error.message, true);
+    report(error);
+  }
+};
+$("#prompt").oninput = () =>
+  ($("#send").disabled = !!state?.busy || !$("#prompt").value.trim());
+$("#prompt").onkeydown = (e) => {
+  if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
+    e.preventDefault();
+    $("#composer").requestSubmit();
+  }
+};
+async function halt() {
+  await request("/operator/stop", {});
+  toast(state?.busy ? "Stopping current turn…" : "No active turn");
+  await refresh();
+}
+document.addEventListener("keydown", (event) => {
+  if (event.ctrlKey && event.shiftKey && event.key === "F12") {
+    event.preventDefault();
+    halt().catch(report);
+  }
+  if (event.key === "Escape" && mobile.matches && !dialog.open)
+    document.body.classList.remove("compact");
+});
+window.onpopstate = () => {
+  if (dialog.open) dialog.close();
+  go(
+    location.pathname === "/models/new" ? "/models" : location.pathname,
+    false,
+  );
+};
+document.addEventListener("click", async (event) => {
+  const button = event.target.closest("button,a,[data-image]");
+  if (!button || button.disabled || (button.form && button.type === "submit"))
+    return;
+  const d = button.dataset;
+  if (button.matches("a")) {
+    event.preventDefault();
+    go(button.pathname);
+    return;
+  }
+  if (d.action === "menu") return document.body.classList.toggle("compact");
+  if (d.action === "cancel") return dialog.close();
+  if (!state || (d.provider && button.classList.contains("selected"))) return;
+  try {
+    if (d.action === "stop") return await halt();
+    if (d.action === "add-model" || d.provider) return addModel(d.provider);
+    if (d.action === "settings" || d.action === "models")
+      return go("/" + d.action);
+    if (d.image) {
+      dialog.className = "expanded";
+      dialog.innerHTML = `<h2 id="dialog-title">Screenshot</h2><img src="/operator/image/${Number(d.image)}" alt="Full screenshot"><footer><button type="button" class="primary" data-action="cancel">Close</button></footer>`;
+      dialog.showModal();
+      return;
+    }
+    if (d.quick) return quick(d.quick);
+    if (d.limits) return editLimits(d.limits);
+    if (d.phone) return phone(d.phone);
+    if (d.action === "new" || d.thread) {
+      thread = Number(d.thread || 0);
+      $("#prompt").value = "";
+      await refresh();
+      go("/");
+      $("#prompt").focus();
+      return;
+    }
+    button.disabled = true;
+    if (d.action === "theme" || d.themeChoice) {
+      const choice =
+        d.themeChoice ||
+        (document.documentElement.dataset.theme === "light" ? "dark" : "light");
+      theme(choice);
+      await request("/operator/preferences", { theme: choice });
+    } else if (d.action === "detect") {
+      const result = await request("/operator/model", {
+        provider: "ollama",
+        discover: "yes",
+        capability_tier: $("dialog select").value,
+      });
+      if (!result.found)
+        throw new Error(
+          "No installed models found. Install one in Ollama first.",
+        );
+      toast(
+        result.added.length
+          ? `Imported ${result.added.length} model(s)`
+          : "All models are already configured",
+      );
+      if (button.isConnected) dialog.close();
+    } else if (d.toggle) {
+      const enable = button.getAttribute("aria-checked") === "false";
+      if (d.toggle.startsWith("model:"))
+        await request("/models/toggle", {
+          id: d.toggle.slice(6),
+          enabled: enable ? "yes" : "no",
+        });
+      else await request("/operator/preferences", { [d.toggle]: enable });
+    } else if (d.test) {
+      const result = await request("/models/test", { id: d.test });
+      toast(
+        result.available
+          ? "Available in provider catalog"
+          : "Model missing from catalog",
+      );
+    } else if (d.decision) {
+      await request(d.legacy === "true" ? "/decide" : "/operator/decide", {
+        id: d.id,
+        decision: d.decision,
+      });
+    } else if (d.alert) {
+      const result = await request("/operator/test", { channel: d.alert });
+      toast(
+        result.ok
+          ? "Test alert sent and inbox checked"
+          : "Test failed. Check your connection.",
+      );
+    } else if (d.disconnect) {
+      await request("/operator/phone", {
+        channel: d.disconnect,
+        disconnect: "yes",
+      });
+      if (button.isConnected) dialog.close();
+    } else return;
+    await refresh();
+  } catch (error) {
+    report(error);
   } finally {
     button.disabled = false;
   }
 });
-
-dialog.addEventListener("close", () => dialog.replaceChildren());
-document.addEventListener("submit", async (event) => {
-  event.preventDefault();
-  const form = event.target;
-  const submit = event.submitter || form.querySelector('button[type="submit"]');
-  const path = form.getAttribute("action");
-  const values = new FormData(form);
-  submit.disabled = true;
-  try {
-    if (path === "/models/add") {
-      if (values.get("api_key") && values.get("api_key_env"))
-        throw new Error("Choose one credential source.");
-      values.set("strengths", values.getAll("strengths").join(","));
-    }
-    if (path === "/api/tasks" && Boolean(values.get("payoff")) !== Boolean(values.get("chance")))
-      throw new Error("Include both payoff and probability or leave both empty.");
-    await request(path, values);
-    if (dialog.contains(form)) dialog.close();
-    const messages = {
-      "/api/environment": "Port saved. Restart to apply.",
-      "/models/add": "Model registered",
-      "/models/limits": "Limits updated",
-      "/api/tasks": "Task saved. Run a cycle to process queued work.",
-    };
-    notify(messages[path] || "Workspace settings saved");
-    if (path !== "/api/environment") await refresh(true);
-  } catch (error) {
-    notify(error.message, true);
-  } finally {
-    submit.disabled = false;
-  }
+refresh().then(() => {
+  if (initialModel && state) addModel();
 });
-
-tick();
-refresh();
-setInterval(tick, 1000);
-setInterval(() => {
-  if (!document.hidden) refresh();
-}, 3000);

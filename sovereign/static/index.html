@@ -1,32 +1,131 @@
 <!doctype html>
 <html lang="en">
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width,initial-scale=1">
-  <meta name="token" content="__TOKEN__">
-  <title>Sovereign Operator</title>
-  <link rel="icon" href="/logo.svg">
-  <link rel="stylesheet" href="/app.css">
-  <script defer src="/app.js"></script>
-</head>
-<body>
-  <aside id="side">
-    <a class="brand" href="/"><img src="/logo.svg" width="36" alt=""><span>Sovereign<b>Operator</b></span></a>
-    <nav id="nav" aria-label="Workspace"></nav>
-    <div class="instance"><svg class="icon"><use href="/icons.svg#server"/></svg><span>Local instance<small id="host"></small></span><i class="dot"></i></div>
-  </aside>
-  <button id="shade" data-action="menu" aria-label="Hide navigation"></button>
-  <main>
-    <header>
-      <button class="plain" data-action="menu" aria-label="Toggle navigation"><svg class="icon"><use href="/icons.svg#panel-left"/></svg></button>
-      <span class="divider"></span><span class="crumb">Workspace</span><span class="crumb">/</span><b id="page"></b>
-      <span class="grow"></span><span class="statusline" id="live"></span>
-      <span class="divider"></span><time id="clock"></time>
-      <a class="plain bell" href="/approvals" aria-label="Pending approvals"><svg class="icon"><use href="/icons.svg#bell"/></svg></a>
-    </header>
-    <div id="view"><p>Connecting to the local workspace…</p></div>
-  </main>
-  <dialog id="detail"></dialog>
-  <div id="toast" role="status" hidden></div>
-</body>
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <meta name="token" content="__TOKEN__" />
+    <title>Sovereign Operator</title>
+    <link rel="icon" href="/logo.svg" />
+    <link rel="stylesheet" href="/app.css" />
+    <script defer src="/app.js"></script>
+  </head>
+  <body>
+    <aside id="side">
+      <div class="brand">
+        <img src="/logo.svg" width="27" alt="" />Sovereign Operator
+      </div>
+      <nav aria-label="Workspace">
+        <a href="/" data-view="Operator"><i data-icon="chat"></i>Operator</a>
+        <a href="/approvals" data-view="Approvals"
+          ><i data-icon="shield-check"></i>Approvals<span id="count"></span
+        ></a>
+        <a href="/models" data-view="Models"
+          ><i data-icon="layers"></i>Models</a
+        >
+        <a href="/settings" data-view="Settings"
+          ><i data-icon="settings"></i>Settings</a
+        >
+      </nav>
+      <div class="history-heading">
+        Chats<button
+          class="icon-button"
+          data-action="new"
+          title="New chat"
+          aria-label="New chat"
+        >
+          <i data-icon="compose"></i>
+        </button>
+      </div>
+      <div id="history"></div>
+      <div class="instance">
+        <i data-icon="monitor"></i>
+        <div>Local workspace<small id="live">Connecting…</small></div>
+      </div>
+    </aside>
+    <button id="shade" data-action="menu" aria-label="Hide navigation"></button>
+    <main>
+      <header>
+        <button
+          class="icon-button"
+          data-action="menu"
+          title="Toggle navigation"
+          aria-label="Toggle navigation"
+        >
+          <i data-icon="panel-left"></i>
+        </button>
+        <span class="divider"></span>
+        <h1>Operator</h1>
+        <span class="grow"></span>
+        <button class="icon-button" data-action="theme" id="theme"></button>
+        <span class="divider"></span>
+        <button
+          data-action="stop"
+          id="stop"
+          title="Emergency stop (Ctrl + Shift + F12)"
+        >
+          <i data-icon="stop"></i>Emergency stop
+        </button>
+      </header>
+      <section id="chat" aria-label="Chat">
+        <div id="scroll">
+          <div id="welcome" hidden>
+            <div id="art"></div>
+            <h2>What can I help with?</h2>
+            <p id="subtitle"></p>
+            <button class="primary" data-action="add-model">
+              <i data-icon="plus"></i>Add Model
+            </button>
+          </div>
+          <div id="messages" role="log"></div>
+        </div>
+        <div class="dock">
+          <div class="quick" aria-label="Quick actions">
+            <button data-quick="files"><i data-icon="folder"></i>Files</button>
+            <button data-quick="terminal">
+              <i data-icon="terminal"></i>Terminal
+            </button>
+            <button data-quick="browser">
+              <i data-icon="globe"></i>Browser
+            </button>
+            <button data-quick="desktop">
+              <i data-icon="monitor"></i>Desktop
+            </button>
+          </div>
+          <form id="composer">
+            <textarea
+              id="prompt"
+              aria-label="Message"
+              rows="2"
+              placeholder="Ask a question or describe a task…"
+              maxlength="12000"
+            ></textarea>
+            <div class="bar">
+              <button type="button" class="plain" id="routing"></button>
+              <span class="divider"></span>
+              <button
+                type="button"
+                class="plain"
+                data-action="settings"
+                id="permission"
+              ></button>
+              <span class="grow"></span>
+              <button
+                type="submit"
+                class="primary"
+                title="Send message (Enter)"
+                aria-label="Send message"
+                id="send"
+                disabled
+              >
+                <i data-icon="up"></i>
+              </button>
+            </div>
+          </form>
+        </div>
+      </section>
+      <section id="view" hidden></section>
+    </main>
+    <dialog aria-labelledby="dialog-title"></dialog>
+    <div id="toast" role="status" hidden></div>
+  </body>
 </html>
