@@ -5,6 +5,7 @@ max_cycles_per_day = 96
 max_calls_per_day = 24
 max_tokens_per_day = 32000
 output_tokens = 256
+chat_output_tokens = 2048
 timeout = 45
 provider = "offline"
 endpoint = "http://127.0.0.1:11434"

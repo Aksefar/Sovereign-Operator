@@ -3,7 +3,7 @@
 import shutil
 import subprocess
 
-from .providers import catalog, check_model
+from .providers import CatalogError, catalog, check_model
 from .registry import add, limits, normalize, sync, toggle
 
 
@@ -54,3 +54,50 @@ def change(db, cfg, path, fields):
     ]
     data["enabled"] = data.get("enabled") == "yes"
     add(db, data, web=True, secret=secret)
+
+
+def setup(db, cfg, fields):
+    """One-step registration. Presets are choices, never preinstalled entries."""
+    import hashlib
+    import os
+
+    from .registry import OFFICIAL_KEYS, PROVIDERS
+    from .router import roster
+
+    provider = fields["provider"]
+    secret = fields.get("api_key", "").strip()
+    url = PROVIDERS[provider] or fields.get("base_url", "").strip().rstrip("/")
+    if provider in OFFICIAL_KEYS and not (secret or os.getenv(OFFICIAL_KEYS[provider])):
+        raise CatalogError("Paste an API key to connect this provider.")
+    if provider == "ollama":
+        url = "http://localhost:11434"
+        secret = None
+    spec = dict(
+        provider=provider,
+        base_url=url,
+        enabled=True,
+        capability_tier=fields.get("capability_tier")
+        or ("fast" if provider == "ollama" else "frontier"),
+    )
+    if fields.get("discover") == "yes" and provider == "ollama":
+        names = catalog(
+            normalize(dict(spec, id="catalog", model_name="catalog"), web=True), cfg
+        )
+    else:
+        presets = {"openai": "gpt-4.1", "anthropic": "claude-sonnet-4-6"}
+        names = [fields.get("model_name", "").strip() or presets.get(provider, "")]
+    sync(db, cfg)
+    existing = {(m["base_url"], m["model_name"]) for m in roster(db)}
+    added = []
+    for name in names:
+        if (url, name) in existing:
+            continue
+        key = hashlib.sha256((url + "\0" + name).encode()).hexdigest()[:16]
+        add(
+            db,
+            dict(spec, id=provider + "-" + key, model_name=name),
+            web=True,
+            secret=secret,
+        )
+        added.append(name)
+    return dict(added=added, found=len(names))

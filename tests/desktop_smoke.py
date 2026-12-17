@@ -41,7 +41,7 @@ def smoke():
 
                 window.centralWidget().page().runJavaScript(
                     """(() => {
-                        if (document.querySelector('h1')?.textContent !== 'Mission Control'
+                        if (document.querySelector('h1')?.textContent !== 'Operator'
                             || document.querySelector('#live')?.textContent !== 'Connected') return false;
                         document.querySelector('[data-action="add-model"]')?.click();
                         return Boolean(document.querySelector('dialog[open] input[type="password"]'));
@@ -55,7 +55,7 @@ def smoke():
             QTimer.singleShot(15000, app.quit)
             launch(cfg, 0, stop)
             timer.stop()
-            assert ready, "Desktop did not render the connected cockpit"
+            assert ready, "Desktop did not render the chat interface"
             assert stop.is_set() and status(db)["daemon_state"] == "stopped"
             assert not status(db)["recent"]
             print(

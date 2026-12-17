@@ -1,154 +1,209 @@
-"""Optional, self-contained Chromium check. Use python -m unittest tests.browser_smoke."""
+"""Fresh workspaces, four views, stable forms and real browser control on loopback."""
 
-import json
 import shutil
-from dataclasses import replace
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from playwright.sync_api import expect, sync_playwright
 
+from sovereign.preferences import DEFAULTS
+from sovereign.tools import Tools
 from sovereign.web import PAGES, server
+from tests.http_fixtures import endpoints
 from tests.test_interfaces import serving
 from tests.test_operator import Workspace
 
 
 class Browser(Workspace):
-    def test_cockpit(self):
-        path = self.cfg.home / "demo.json"
-        leads = json.loads(self.cfg.leads.read_text())
-        leads[0]["evidence"] = "<script>window.compromised=true</script>"
-        path.write_text(json.dumps(leads))
-        cfg = replace(self.cfg, leads=path)
-        with serving(server(cfg, 0)) as host, sync_playwright() as pw:
-            base = "http://" + host
-            browser = pw.chromium.launch(executable_path=shutil.which("chromium"))
-            errors = []
-            page = browser.new_page(viewport={"width": 1366, "height": 850})
-            page.on("pageerror", lambda e: errors.append(str(e)))
-            page.set_default_timeout(7000)
-            page.goto(base)
-            page.get_by_role("button", name="Run cycle").click()
-            expect(page.locator("#pending")).to_have_text("9", timeout=12000)
-            page.get_by_label("All agents").select_option("Research Analyst")
-            page.get_by_label("All severities").select_option("info")
-            page.get_by_label("All models").select_option("Local rules")
-            expect(page.locator("#feed .event")).to_have_count(3)
-            page.locator("#feed .event").first.click()
-            expect(page.locator("dialog")).to_contain_text("Session #0001")
-            page.keyboard.press("Escape")
-            page.goto(base + "/approvals")
-            page.locator(".action details summary").nth(3).click()
-            expect(page.locator(".action").nth(3)).to_contain_text("<script>")
-            self.assertFalse(page.evaluate("Boolean(window.compromised)"))
-            page.get_by_role("button", name="Approve", exact=True).first.click()
-            expect(page.locator(".action")).to_have_count(8)
-            page.get_by_role("button", name="Reject").first.click()
-            expect(page.locator("#pending")).to_have_text("7")
-            page.goto(base + "/workspace")
-            page.get_by_role("button", name="results.json").first.click()
-            expect(page.locator("dialog pre")).to_contain_text('"tests": 2')
-            page.goto(base + "/models/new")
-            page.get_by_label("Registry ID").fill("demo")
-            page.get_by_label("Model name").fill("test-model")
-            page.get_by_role("button", name="Register model").click()
-            page.get_by_role("button", name="Enable inference").click()
-            expect(page.get_by_role("button", name="Disable")).to_be_visible()
-            page.goto(base + "/settings")
-            page.get_by_label("Daily cycles").fill("55")
-            page.get_by_role("button", name="Save settings").click()
-            expect(page.locator("#toast")).to_contain_text("saved")
-            page.reload()
-            expect(page.get_by_label("Daily cycles")).to_have_value("55")
-            page.set_viewport_size({"width": 390, "height": 844})
-            for view in PAGES:
-                page.goto(base + view)
-                page.wait_for_selector("h1")
-                self.assertTrue(
-                    page.evaluate("document.documentElement.scrollWidth <= innerWidth"),
-                    view,
-                )
-            page.get_by_label("Toggle navigation").click()
-            expect(page.get_by_role("navigation")).to_be_visible()
-            self.assertEqual(errors, [])
-            browser.close()
-
-
-class FirstLaunch(Workspace):
     populated = False
 
-    def test_submit_review_and_model_wizard(self):
-        from tests.http_fixtures import endpoints
+    def setUp(self):
+        super().setUp()
+        self.base = "http://" + self.enterContext(serving(server(self.cfg, 0)))
+        pw = self.enterContext(sync_playwright())
+        browser = pw.chromium.launch(executable_path=shutil.which("chromium"))
+        self.addCleanup(browser.close)
+        self.page = browser.new_page(
+            viewport={"width": 1280, "height": 800}, color_scheme="dark"
+        )
+        self.page.set_default_timeout(5000)
+        self.errors = []
+        self.page.on("pageerror", lambda e: self.errors.append(str(e)))
+        self.page.on(
+            "console",
+            lambda e: self.errors.append(e.text) if e.type == "error" else None,
+        )
+        self.page.goto(self.base)
+        expect(self.page.locator("#live")).to_have_text("Connected")
 
-        with (
-            serving(server(self.cfg, 0)) as host,
-            endpoints() as (api, records),
-            sync_playwright() as pw,
-        ):
-            base = "http://" + host
-            browser = pw.chromium.launch(executable_path=shutil.which("chromium"))
-            page = browser.new_page(viewport={"width": 1280, "height": 800})
-            errors = []
-            page.on("pageerror", lambda e: errors.append(str(e)))
-            page.set_default_timeout(7000)
-            page.goto(base)
-            expect(page.locator(".next")).to_contain_text("No pending directives")
-            expect(page.locator(".event, .priority, .run")).to_have_count(0)
-            page.get_by_role("button", name="New task").click()
-            for name, text in (
-                ("Goal", "goal from user"),
-                ("Task title", "request from user"),
-                ("Evidence or source", "a source"),
-                ("Requested next step", "requested action"),
-            ):
-                page.get_by_label(name, exact=True).fill(text)
-            page.get_by_label("Approval scope").select_option("spend")
-            page.get_by_role("button", name="Queue task").click()
-            expect(page.locator("dialog")).not_to_be_visible()
-            page.goto(base + "/tasks")
-            expect(page.locator(".lane.queued")).to_contain_text("request from user")
-            page.goto(base)
-            page.get_by_role("button", name="Run cycle").click()
-            expect(page.locator("#pending")).to_have_text("1")
-            page.locator(".priority").click()
-            expect(page.locator("dialog")).to_contain_text("requested action")
-            expect(page.locator("dialog")).not_to_contain_text("NaN")
-            page.goto(base + "/approvals")
-            expect(page.locator(".action")).to_have_count(1)
-            page.get_by_role("button", name="Approve handoff").click()
-            expect(page.locator(".action")).to_have_count(0)
-            page.goto(base + "/brief")
-            expect(page.locator("#view")).to_contain_text("No active candidates")
-            page.goto(base + "/models")
-            page.get_by_role("button", name="Add Model").click()
-            expect(page.locator("dialog")).to_be_visible()
-            provider = page.get_by_label("Provider", exact=True)
-            provider.select_option("openai")
-            expect(page.locator("#login")).to_be_visible()
-            provider.select_option("anthropic")
-            expect(page.get_by_label("Base URL")).to_have_value(
-                "https://api.anthropic.com/v1"
+    def tearDown(self):
+        self.assertEqual(self.errors, [])
+        super().tearDown()
+
+    def test_theme_clean_navigation_and_stable_forms(self):
+        p = self.page
+        expect(p.locator("nav a")).to_have_count(4)
+        expect(p.locator(".message")).to_have_count(0)
+        expect(p.locator("html")).to_have_attribute("data-theme", "dark")
+        p.locator("#theme").click()
+        expect(p.locator("html")).to_have_attribute("data-theme", "light")
+        p.reload()
+        expect(p.locator("#live")).to_have_text("Connected")
+        expect(p.locator("html")).to_have_attribute("data-theme", "light")
+        p.get_by_role("button", name="Add Model").click()
+        key = p.get_by_label("API key")
+        expect(key).to_have_attribute("type", "password")
+        key.fill("typing")
+        p.mouse.move(10, 10)
+        with p.expect_response("**/operator/state*"):
+            p.mouse.move(20, 20)
+        expect(key).to_be_focused()
+        expect(key).to_have_value("typing")
+        p.mouse.click(10, 10)
+        expect(p.locator("dialog")).to_be_visible()
+        p.keyboard.press("Escape")
+        expect(p.locator("dialog")).not_to_be_visible()
+        p.get_by_role("button", name="Add Model").click()
+        p.mouse.click(10, 10)
+        expect(p.locator("dialog")).not_to_be_visible()
+        p.get_by_role("link", name="Settings").click()
+        expect(p.get_by_text("Not configured", exact=True)).to_have_count(2)
+        p.locator("[data-phone=email]").click()
+        p.get_by_label("Mailbox address").fill("user@example.org")
+        p.get_by_role("button", name="Cancel").click()
+        p.get_by_role("link", name="Approvals").click()
+        expect(p.get_by_text("No pending approvals")).to_be_visible()
+        p.set_viewport_size({"width": 390, "height": 812})
+        for path in PAGES:
+            p.goto(self.base + path)
+            expect(p.locator("#live")).to_have_text("Connected")
+            self.assertTrue(
+                p.evaluate("document.documentElement.scrollWidth <= innerWidth"), path
             )
-            provider.select_option("openai_compatible")
-            page.get_by_label("Registry ID").fill("private")
-            page.get_by_label("Provider label").fill("Private service")
-            page.get_by_label("Base URL").fill(api)
-            key = page.get_by_label("API key", exact=True)
-            expect(key).to_have_attribute("type", "password")
-            key.fill("private-fixture-key")
-            page.get_by_role("button", name="Load models").click()
-            expect(page.locator("#catalog option")).to_have_count(1)
-            page.get_by_label("Model name").fill("custom")
-            page.get_by_label("coding", exact=True).check()
-            page.get_by_role("button", name="Register model").click()
-            expect(page.locator(".grid")).to_contain_text("Private service")
-            self.assertNotIn("private-fixture-key", page.content())
-            page.get_by_role("button", name="Test connection").click()
-            expect(page.locator("#toast")).to_contain_text(
-                "Available in provider catalog"
+        p.keyboard.press("Escape")
+        p.get_by_label("Toggle navigation").click()
+        expect(p.get_by_role("navigation")).to_be_visible()
+
+    def test_add_and_chat_with_real_http(self):
+        p = self.page
+        with endpoints() as (api, records):
+            p.get_by_role("link", name="Models").click()
+            p.get_by_role("button", name="Add Model").click()
+            p.get_by_text("Custom OpenAI-Compatible").click()
+            p.get_by_label("Base URL").fill(api)
+            p.get_by_label("API key").fill("fixture-key")
+            p.get_by_label("Model name").fill("custom")
+            p.get_by_role("button", name="Save", exact=True).click()
+            expect(p.locator("dialog")).not_to_be_visible()
+            self.assertNotIn("fixture-key", p.content())
+            p.get_by_role("button", name="Test connection").click()
+            expect(p.locator("#toast")).to_have_text("Available in provider catalog")
+            p.get_by_text("Edit limits").click()
+            p.get_by_label("Daily token limit").fill("9876")
+            p.get_by_text("Save limits").click()
+            expect(p.locator(".row")).to_contain_text("9,876 left")
+            p.get_by_role("link", name="Operator").click()
+            p.locator("#prompt").fill("<script>window.compromised=true</script>")
+            p.locator("#prompt").press("Enter")
+            expect(p.locator(".message.assistant")).to_contain_text(
+                "custom fixture response"
             )
-            page.get_by_role("button", name="Edit limits").click()
-            page.get_by_label("Daily token limit").fill("4321")
-            page.get_by_role("button", name="Save limits").click()
-            expect(page.locator(".grid")).to_contain_text("4,321 left")
-            self.assertEqual([r[0] for r in records], ["/v1/models"] * 2)
-            self.assertEqual(errors, [])
-            browser.close()
+            self.assertFalse(p.evaluate("Boolean(window.compromised)"))
+            self.assertEqual(
+                [x[0] for x in records], ["/v1/models", "/v1/chat/completions"]
+            )
+            p.get_by_role("button", name="New chat").click()
+            expect(p.locator("#welcome")).to_be_visible()
+            p.locator("#history button").click()
+            expect(p.locator(".message.assistant")).to_contain_text(
+                "custom fixture response"
+            )
+
+    def test_quick_browser_capture_is_approved_and_persisted(self):
+        p = self.page
+        p.get_by_role("link", name="Settings").click()
+        switch = p.get_by_role("switch", name="Browser automation")
+        switch.click()
+        expect(switch).to_have_attribute("aria-checked", "true")
+        p.get_by_role("link", name="Operator").click()
+        with endpoints() as (api, records):
+            p.get_by_role("button", name="Browser", exact=True).click()
+            p.locator("dialog input[type=url]").fill(api + "/api/tags")
+            p.get_by_role("button", name="Request approval").click()
+            approve = p.get_by_role("button", name="Approve", exact=True)
+            expect(approve).to_be_visible()
+            self.assertEqual(records, [])
+            approve.click()
+            expect(p.locator(".tool .output")).to_contain_text(
+                "local:latest", timeout=15000
+            )
+            expect(p.locator(".tool img")).to_be_visible()
+            p.reload()
+            p.locator(".tool img").click()
+            expect(p.locator("dialog img")).to_be_visible()
+            self.assertGreater(
+                p.locator("dialog img").evaluate("img=>img.naturalWidth"), 0
+            )
+            p.keyboard.press("Escape")
+
+    def test_approval_and_stop(self):
+        p = self.page
+        p.get_by_role("link", name="Settings").click()
+        switch = p.get_by_role("switch", name="Writes, shell & scripts")
+        switch.click()
+        expect(switch).to_have_attribute("aria-checked", "true")
+        p.get_by_role("link", name="Operator").click()
+        for stop in (True, False):
+            p.get_by_role("button", name="Files").click()
+            p.locator("#tool").select_option("write")
+            p.get_by_label("File name").fill("report")
+            p.locator("dialog textarea").fill("reviewed")
+            p.get_by_role("button", name="Request approval").click()
+            expect(p.locator("#count")).to_have_text("1")
+            if stop:
+                p.keyboard.press("Control+Shift+F12")
+                expect(p.locator(".tool")).to_contain_text("Stopped")
+                self.assertFalse((self.cfg.home / "workspace/report").exists())
+            else:
+                p.get_by_role("link", name="Approvals").click()
+                expect(p.locator(".approval")).to_contain_text("reviewed")
+                p.get_by_role("button", name="Approve", exact=True).click()
+                p.get_by_role("link", name="Operator").click()
+                expect(p.locator(".tool").last).to_contain_text("Saved report")
+                self.assertEqual(
+                    (self.cfg.home / "workspace/report").read_text(), "reviewed"
+                )
+
+
+class BrowserTools(Workspace):
+    populated = False
+
+    def test_playwright_navigation_form_and_screenshot(self):
+        class Form(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html")
+                self.end_headers()
+                self.wfile.write(
+                    b"""<input id="name"><button onclick="document.querySelector('p').textContent=document.querySelector('input').value">Apply</button><p></p>"""
+                )
+
+        host = self.enterContext(serving(ThreadingHTTPServer(("127.0.0.1", 0), Form)))
+        tools = Tools(self.cfg.home, threading.Event())
+        self.addCleanup(tools.close)
+        for action, args in [
+            ("navigate", dict(url="http://" + host)),
+            ("fill", dict(selector="#name", text="typed value")),
+            ("click", dict(selector="button")),
+            ("scrape", dict(selector="p")),
+            ("screenshot", {}),
+        ]:
+            output, image = tools.dispatch(
+                "browser." + action, args, DEFAULTS | dict(browser=True), approved=True
+            )
+            self.assertTrue(image.startswith(b"\xff\xd8"))
+            if action == "scrape":
+                self.assertIn("typed value", output)

@@ -8,37 +8,26 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs
 
+from . import api
 from .cockpit import change_port, read_api, update
 from .config import effective
 from .inputs import submit
 from .model_ui import change
+from .operator import Operator
 from .policy import decide
 from .providers import CatalogError
 from .store import connect
 from .supervisor import ERRORS, Paused, background_cycle
+from .tools import BROWSER_AGENT, ToolError
 
 STATIC = Path(__file__).with_name("static")
-PAGES = (
-    "/",
-    "/activity",
-    "/tasks",
-    "/sessions",
-    "/approvals",
-    "/history",
-    "/brief",
-    "/models",
-    "/models/new",
-    "/memory",
-    "/workspace",
-    "/settings",
-)
+PAGES = ("/", "/approvals", "/settings", "/models", "/models/new")
 ASSETS = {
     "/app.css": "text/css",
     "/app.js": "text/javascript",
     "/icons.svg": "image/svg+xml",
     "/inter.woff2": "font/woff2",
     "/logo.svg": "image/svg+xml",
-    "/waves.svg": "image/svg+xml",
 }
 
 
@@ -61,6 +50,8 @@ def server(cfg, port, stop=None):
 
         def server_close(self):
             stop.set()
+            if hasattr(self, "operator"):
+                self.operator.close()
             super().server_close()
             if self.worker:
                 self.worker.join()
@@ -75,6 +66,8 @@ def server(cfg, port, stop=None):
             pass
 
         def allowed(self):
+            if BROWSER_AGENT in self.headers.get("User-Agent", ""):
+                return False
             return self.headers.get("Host") in (
                 f"127.0.0.1:{self.server.server_port}",
                 f"localhost:{self.server.server_port}",
@@ -88,9 +81,10 @@ def server(cfg, port, stop=None):
             self.send_header(
                 "Cache-Control",
                 "no-store"
-                if kind.startswith(("text/html", "application/json"))
+                if kind.startswith(("text/html", "application/json", "image/jpeg"))
                 else "no-cache",
             )
+            self.send_header("Cross-Origin-Resource-Policy", "same-origin")
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header(
                 "Content-Security-Policy",
@@ -116,6 +110,18 @@ def server(cfg, port, stop=None):
                     )
                     return self.reply(200, page, "text/html; charset=utf-8")
                 with closing(connect(cfg, False)) as db:
+                    if self.path.split("?", 1)[0] == "/operator/state":
+                        return self.reply(
+                            200, api.snapshot(db, self.server.operator, self.path)
+                        )
+                    if self.path.startswith("/operator/image/"):
+                        row = db.execute(
+                            "SELECT image FROM messages WHERE id=?",
+                            (int(self.path.split("/")[-1]),),
+                        ).fetchone()
+                        if not row or not row[0]:
+                            raise FileNotFoundError
+                        return self.reply(200, row[0], "image/jpeg")
                     self.reply(200, read_api(db, cfg, self.path))
             except FileNotFoundError:
                 self.reply(404, {"error": "Resource unavailable"})
@@ -141,6 +147,13 @@ def server(cfg, port, stop=None):
                     return self.send_error(403)
                 with closing(connect(cfg, False)) as db:
                     current = effective(db, cfg)
+                    if self.path.startswith("/operator/"):
+                        return self.reply(
+                            200,
+                            api.action(
+                                db, current, self.server.operator, self.path, fields
+                            ),
+                        )
                     if self.path == "/api/run":
                         return self.reply(202, {"run_id": self.server.run_cycle(db)})
                     if self.path == "/api/tasks":
@@ -168,7 +181,7 @@ def server(cfg, port, stop=None):
                             return self.reply(200, result)
                     else:
                         return self.send_error(404)
-            except CatalogError as exc:
+            except (CatalogError, ToolError) as exc:
                 return self.reply(400, {"error": str(exc)})
             except Paused as exc:
                 return self.reply(409, {"error": str(exc)})
@@ -188,4 +201,6 @@ def server(cfg, port, stop=None):
             self.send_header("Location", "/" if self.path == "/decide" else "/models")
             self.end_headers()
 
-    return Cockpit(("127.0.0.1", port), Handler)
+    httpd = Cockpit(("127.0.0.1", port), Handler)
+    httpd.operator = Operator(cfg)
+    return httpd

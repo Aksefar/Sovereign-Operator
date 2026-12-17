@@ -253,3 +253,70 @@ def infer(cfg, db, task, instruction, facts, *, depth, run=None, stop=None):
         attempted.add(m["id"])
         retries += 1
     return None
+
+
+def chat_task(prompt, followup=False):
+    import re
+
+    if re.search(
+        r"\b(code|coding|program|refactor|implement|build|debug|script|python|sql|javascript|tests?)\b",
+        prompt,
+        re.I,
+    ):
+        return "coding", "high"
+    if (
+        followup
+        or len(prompt) > 400
+        or re.search(
+            r"\b(reason(?:ing)?|complex|compare|analy[sz]e|analysis|plan|prove|solve|research|"
+            r"explain why|browser|open|web|visit|browse|scrape|navigate|desktop|computer|"
+            r"screen\w*|mouse|click|drag|type|hotkey|scroll|form|files?|folder|directory|"
+            r"workspace|terminal|shell|command|execute|run|send|login|submit|https?)\b",
+            prompt,
+            re.I,
+        )
+    ):
+        return "reasoning", "high"
+    return "drafting", "low"
+
+
+def chat(db, cfg, system, messages, kind, emit, stop, image=None):
+    from .stream import ERRORS, stream
+    from .tools import check
+
+    task, level = kind
+    charge = len(system.encode()) + sum(
+        len(item["content"].encode()) + 24 for item in messages
+    )
+    charge += cfg.output_tokens + 256 + (4096 if image else 0)
+    attempted = set()
+    chain = []
+    while True:
+        check(stop)
+        m, rid = reserve(db, cfg, None, task, level, charge, attempted, chain)
+        if not m:
+            raise ProviderError(
+                "No available model. Check Models and daily budgets. "
+                + " · ".join(chain)
+            )
+
+        def publish(text, model=m["model_name"]):
+            emit(text, model)
+
+        try:
+            publish("")
+            text, counts = stream(m, system, messages, cfg, publish, stop, image)
+        except InterruptedError:
+            db.execute("UPDATE routes SET outcome='interrupted' WHERE id=?", (rid,))
+            raise
+        except ProviderError as exc:
+            error = exc
+        except ERRORS as exc:
+            error = ProviderError(type(exc).__name__)
+        else:
+            settle(db, m, rid, counts, None)
+            check(stop)
+            return text, m["model_name"]
+        settle(db, m, rid, None, error)
+        chain.append(f"{m['model_name']} ({error.reason})")
+        attempted.add(m["id"])

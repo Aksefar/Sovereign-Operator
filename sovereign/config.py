@@ -25,6 +25,7 @@ class Settings:
     output_tokens: int
     timeout: int
     point_value: int
+    chat_output_tokens: int = 2048
 
 
 def load(config=None, home=None):
@@ -84,6 +85,7 @@ LIMITS = {
         ("max_calls_per_day", 0, 100000),
         ("max_tokens_per_day", 0, 10**9),
         ("output_tokens", 1, 4096),
+        ("chat_output_tokens", 1, 8192),
         ("timeout", 1, 90),
         ("point_value", 0, 10000),
     ]
