@@ -4,7 +4,9 @@ import json
 import time
 from hashlib import sha256
 
+from .kanban import schedule
 from .policy import POLICY, Tier
+from .privacy import redact
 from .store import write
 
 ACTIONS = tuple(k for k, tier in POLICY.items() if tier != Tier.AUTO)
@@ -22,7 +24,7 @@ def clean(text, limit):
     result = " ".join("".join(c if c.isprintable() else " " for c in text).split())
     if not result:
         raise ValueError("Text contains no printable content")
-    return result
+    return redact(result)
 
 
 def validate(lead):
@@ -70,10 +72,12 @@ def submit(db, *, goal, title, evidence, step, kind, action, **estimates):
     )
     key = identity(goal, lead)
     with write(db):
-        db.execute(
+        added = db.execute(
             "INSERT OR IGNORE INTO inputs VALUES(?,?,?,?)",
             (key, goal, json.dumps(lead), time.time()),
         )
+        if added.rowcount:
+            schedule(db, key, lead["title"], "queued")
     return key
 
 

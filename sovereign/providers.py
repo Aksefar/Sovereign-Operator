@@ -7,6 +7,8 @@ from urllib.error import HTTPError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
+from .privacy import redact
+
 
 class NoRedirect(HTTPRedirectHandler):
     def redirect_request(self, *args):
@@ -143,7 +145,7 @@ def complete(m, prompt, cfg):
     provider = m["provider"]
     payload = dict(
         model=m["model_name"],
-        messages=[dict(role="user", content=prompt)],
+        messages=[dict(role="user", content=redact(prompt))],
         stream=False,
     )
     headers = auth(m)
@@ -189,4 +191,4 @@ def complete(m, prompt, cfg):
         key = os.getenv(m["api_key_env"])
         if key:
             text = text.replace(key, "••••••••")
-    return text, counts if measured else None
+    return redact(text), counts if measured else None

@@ -20,9 +20,8 @@ def build(cfg, key, lead):
     parent = cfg.home / "proof"
     parent.mkdir(exist_ok=True)
     target = parent / key
-    if target.exists():
-        # A crash can leave a completed atomic rename before the finding commit.
-        return str(target.relative_to(cfg.home))
+    if parent.resolve() != parent or target.is_symlink():
+        raise ValueError("Invalid proof directory")
     with tempfile.TemporaryDirectory(dir=parent) as tmp:
         folder = Path(tmp) / "artifact"
         folder.mkdir()
@@ -54,7 +53,23 @@ def build(cfg, key, lead):
         (folder / "results.json").write_text(
             json.dumps(result, indent=2), encoding="utf-8"
         )
-        folder.rename(target)
+        if target.exists():
+            # A crash may leave an earlier proof. Never execute it or trust its result.
+            for path in folder.iterdir():
+                old = target / path.name
+                if old.is_symlink() or not old.is_file() or old.stat().st_size > 262144:
+                    raise ValueError("Invalid cached proof")
+                if path.name == "results.json":
+                    previous = json.loads(old.read_bytes())
+                    if any(
+                        previous[k] != result[k]
+                        for k in ("tests", "result", "repetitions")
+                    ):
+                        raise ValueError("Proof mismatch")
+                elif old.read_bytes() != path.read_bytes():
+                    raise ValueError("Proof inputs changed")
+        else:
+            folder.rename(target)
     return str(target.relative_to(cfg.home))
 
 

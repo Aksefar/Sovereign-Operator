@@ -1,27 +1,37 @@
-"""Fresh workspaces, four views, stable forms and real browser control on loopback."""
+"""Fresh workspaces, six views, stable forms and real browser control on loopback."""
 
-import shutil
+import os
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from playwright.sync_api import expect, sync_playwright
 
 from sovereign.preferences import DEFAULTS
-from sovereign.tools import Tools
+from sovereign.tools import Tools, chromium_path
 from sovereign.web import PAGES, server
 from tests.http_fixtures import endpoints
 from tests.test_interfaces import serving
 from tests.test_operator import Workspace
 
 
-class Browser(Workspace):
+class BrowserWorkspace(Workspace):
     populated = False
 
+    def setUp(self):
+        browser = os.getenv("SO_CHROMIUM")
+        super().setUp()
+        if browser:
+            os.environ["SO_CHROMIUM"] = browser
+
+
+class Browser(BrowserWorkspace):
     def setUp(self):
         super().setUp()
         self.base = "http://" + self.enterContext(serving(server(self.cfg, 0)))
         pw = self.enterContext(sync_playwright())
-        browser = pw.chromium.launch(executable_path=shutil.which("chromium"))
+        browser = pw.chromium.launch(
+            executable_path=chromium_path(), chromium_sandbox=True
+        )
         self.addCleanup(browser.close)
         self.page = browser.new_page(
             viewport={"width": 1280, "height": 800}, color_scheme="dark"
@@ -40,9 +50,64 @@ class Browser(Workspace):
         self.assertEqual(self.errors, [])
         super().tearDown()
 
+    def test_board_drag_edit_and_delete(self):
+        p = self.page
+        p.get_by_role("link", name="Kanban").click()
+        expect(p.locator(".lane")).to_have_count(6)
+        expect(p.locator(".task")).to_have_count(0)
+        p.get_by_text("New task").click()
+        title = p.locator("dialog textarea")
+        title.fill("Review changes")
+        p.locator("dialog [name=priority]").select_option("high")
+        p.get_by_label("Tags, separated by commas").fill("review, release")
+        with p.expect_response("**/operator/state*"):
+            title.focus()
+        expect(title).to_be_focused()
+        p.get_by_text("Create task").click()
+        item = p.locator(".task")
+        expect(item).to_contain_text("Review changes")
+        item.drag_to(p.locator(".queued"))
+        expect(p.locator(".queued .task")).to_have_count(1)
+        p.reload()
+        expect(p.locator(".queued .task")).to_contain_text("release")
+        item.click()
+        title.fill("Edited")
+        p.get_by_text("Save changes").click()
+        expect(item).to_contain_text("Edited")
+        item.click()
+        p.get_by_text("Delete task").click()
+        p.get_by_text("Confirm deletion").click()
+        expect(item).to_have_count(0)
+
+    def test_chat_to_skill_trace_and_board(self):
+        import json
+
+        p = self.page
+        p.locator("[data-quick=files]").click()
+        p.get_by_role("button", name="Run", exact=True).click()
+        expect(p.locator(".verified")).to_contain_text("Verified")
+        with p.expect_download() as downloaded:
+            p.get_by_role("link", name="JSON").click()
+        events = json.loads(downloaded.value.path().read_bytes())["timeline"]
+        self.assertEqual(events[-1]["result"], "passed")
+        p.get_by_text("Save skill").click()
+        p.get_by_label("Skill name").fill("Check workspace")
+        p.get_by_role("button", name="Save", exact=True).click()
+        p.get_by_text("Inspect & replay").click()
+        p.get_by_text("JSON manifest").click()
+        expect(p.locator("details").last).to_contain_text("sha256")
+        p.get_by_role("button", name="Replay", exact=True).click()
+        expect(p.locator(".verified")).to_contain_text("Verified")
+        p.get_by_text("Add to Kanban").click()
+        expect(p.locator(".done .task")).to_contain_text("Check workspace")
+        p.locator(".task").click()
+        p.get_by_text("Open chat").click()
+        expect(p.locator("dialog")).not_to_be_visible()
+        expect(p.locator("#session")).to_contain_text("Session #2")
+
     def test_theme_clean_navigation_and_stable_forms(self):
         p = self.page
-        expect(p.locator("nav a")).to_have_count(4)
+        expect(p.locator("nav a")).to_have_count(6)
         expect(p.locator(".message")).to_have_count(0)
         expect(p.locator("html")).to_have_attribute("data-theme", "dark")
         p.locator("#theme").click()
@@ -102,7 +167,7 @@ class Browser(Workspace):
             p.get_by_label("Daily token limit").fill("9876")
             p.get_by_text("Save limits").click()
             expect(p.locator(".row")).to_contain_text("9,876 left")
-            p.get_by_role("link", name="Operator").click()
+            p.get_by_role("link", name="Chat").click()
             p.locator("#prompt").fill("<script>window.compromised=true</script>")
             p.locator("#prompt").press("Enter")
             expect(p.locator(".message.assistant")).to_contain_text(
@@ -125,7 +190,7 @@ class Browser(Workspace):
         switch = p.get_by_role("switch", name="Browser automation")
         switch.click()
         expect(switch).to_have_attribute("aria-checked", "true")
-        p.get_by_role("link", name="Operator").click()
+        p.get_by_role("link", name="Chat").click()
         with endpoints() as (api, records):
             p.get_by_role("button", name="Browser", exact=True).click()
             p.locator("dialog input[type=url]").fill(api + "/api/tags")
@@ -152,7 +217,7 @@ class Browser(Workspace):
         switch = p.get_by_role("switch", name="Writes, shell & scripts")
         switch.click()
         expect(switch).to_have_attribute("aria-checked", "true")
-        p.get_by_role("link", name="Operator").click()
+        p.get_by_role("link", name="Chat").click()
         for stop in (True, False):
             p.get_by_role("button", name="Files").click()
             p.locator("#tool").select_option("write")
@@ -168,16 +233,14 @@ class Browser(Workspace):
                 p.get_by_role("link", name="Approvals").click()
                 expect(p.locator(".approval")).to_contain_text("reviewed")
                 p.get_by_role("button", name="Approve", exact=True).click()
-                p.get_by_role("link", name="Operator").click()
+                p.get_by_role("link", name="Chat").click()
                 expect(p.locator(".tool").last).to_contain_text("Saved report")
                 self.assertEqual(
                     (self.cfg.home / "workspace/report").read_text(), "reviewed"
                 )
 
 
-class BrowserTools(Workspace):
-    populated = False
-
+class BrowserTools(BrowserWorkspace):
     def test_playwright_navigation_form_and_screenshot(self):
         class Form(BaseHTTPRequestHandler):
             def log_message(self, *args):
@@ -202,7 +265,10 @@ class BrowserTools(Workspace):
             ("screenshot", {}),
         ]:
             output, image = tools.dispatch(
-                "browser." + action, args, DEFAULTS | dict(browser=True), approved=True
+                "browser." + action,
+                args,
+                DEFAULTS | dict(browser=True, hosts="127.0.0.1"),
+                approved=True,
             )
             self.assertTrue(image.startswith(b"\xff\xd8"))
             if action == "scrape":

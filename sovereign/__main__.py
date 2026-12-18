@@ -6,6 +6,7 @@ import sys
 import threading
 from contextlib import closing
 
+from . import approvals, gateway, kanban, skills
 from .briefing import brief
 from .config import effective, load, load_environment
 from .inputs import ACTIONS, ESTIMATES, submit
@@ -52,6 +53,11 @@ def main():
     parser.add_argument("--config", help="TOML settings file")
     parser.add_argument("--home", help="private state and evidence directory")
     commands = parser.add_subparsers(dest="cmd", required=True)
+    commands.add_parser("board")
+    commands.add_parser("control").add_argument("command", nargs="+")
+    export = commands.add_parser("trace")
+    export.add_argument("session", type=int)
+    export.add_argument("--format", choices=("json", "md"), default="json")
     for name in ("status", "run-once", "brief", "daemon"):
         commands.add_parser(name)
     commands.add_parser("queue").add_argument(
@@ -183,12 +189,25 @@ def main():
                         indent=2,
                     )
                 )
+            case "board":
+                print(json.dumps(kanban.cards(db), indent=2))
+            case "trace":
+                print(skills.timeline(db, args.session, args.format))
+            case "control":
+                print(gateway.command(db, " ".join(args.command)))
             case "status":
                 print(json.dumps(status(db), indent=2))
             case "queue":
-                print(json.dumps(list(queue(db, args.all)), indent=2))
+                print(
+                    json.dumps(
+                        list(queue(db, args.all)) + approvals.pending(db), indent=2
+                    )
+                )
             case "approve" | "reject":
-                print("\n".join(decide(db, cfg, args.ids, args.cmd == "approve")))
+                if len(args.ids) == 1 and approvals.decide(db, args.ids[0], args.cmd):
+                    print("Recorded", args.cmd, args.ids[0])
+                else:
+                    print("\n".join(decide(db, cfg, args.ids, args.cmd == "approve")))
             case "brief":
                 with write(db):
                     body = brief(db, cfg)
@@ -196,7 +215,11 @@ def main():
             case "run-once":
                 print(cycle(db, cfg, stop=stop))
             case "daemon":
-                daemon(db, cfg, stop)
+                listeners = gateway.start(cfg, stop)
+                try:
+                    daemon(db, cfg, stop)
+                finally:
+                    gateway.shutdown(stop, listeners)
             case "init":
                 print("SQLite initialized. No credentials required for offline mode.")
             case "desktop":
@@ -210,7 +233,8 @@ def main():
 
 
 if __name__ == "__main__":
-    sys.stdout.reconfigure(encoding="utf-8")
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
     try:
         main()
     except ERRORS as exc:

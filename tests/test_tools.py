@@ -5,7 +5,7 @@ import threading
 from unittest.mock import Mock, patch
 
 from sovereign.preferences import DEFAULTS
-from sovereign.tools import ToolError, Tools
+from sovereign.tools import ToolError, Tools, command, windows_command
 from tests.test_operator import Workspace
 
 
@@ -60,6 +60,26 @@ class Dispatch(Workspace):
         self.stop.set()
         with self.assertRaises(InterruptedError):
             run("write", path="x", text="no")
+
+    def test_windows_commands_are_fixed_and_preserve_file_input(self):
+        root = self.cfg.home / "workspace"
+        root.mkdir()
+        (root / "note").touch()
+        data = b"z\na\nb\nc\nd\ne\nf\ng\nh\ni\nj\n"
+        for action, expected in {
+            "pwd": str(root),
+            "ls": "note",
+            "cat": data.decode().rstrip(),
+            "wc": "11 11 22",
+            "head": data[:-2].decode().rstrip(),
+            "tail": data[2:].decode().rstrip(),
+            "sort": (data[2:] + data[:2]).decode().rstrip(),
+        }.items():
+            with self.subTest(action=action):
+                result = command(root, windows_command(action), data, self.stop)
+                self.assertEqual(result.rstrip(), expected)
+        with self.assertRaises(KeyError):
+            windows_command("cat && echo")
 
     def test_desktop_input_and_capture(self):
         driver = Mock()

@@ -7,6 +7,7 @@
     <title>Sovereign Operator</title>
     <link rel="icon" href="/logo.svg" />
     <link rel="stylesheet" href="/app.css" />
+    <script defer src="/workspace.js"></script>
     <script defer src="/app.js"></script>
   </head>
   <body>
@@ -15,7 +16,13 @@
         <img src="/logo.svg" width="27" alt="" />Sovereign Operator
       </div>
       <nav aria-label="Workspace">
-        <a href="/" data-view="Operator"><i data-icon="chat"></i>Operator</a>
+        <a href="/" data-view="Chat"><i data-icon="chat"></i>Chat</a>
+        <a href="/kanban" data-view="Kanban"
+          ><i data-icon="columns-3"></i>Kanban</a
+        >
+        <a href="/skills" data-view="Skills"
+          ><i data-icon="workflow"></i>Skills</a
+        >
         <a href="/approvals" data-view="Approvals"
           ><i data-icon="shield-check"></i>Approvals<span id="count"></span
         ></a>
@@ -54,8 +61,14 @@
           <i data-icon="panel-left"></i>
         </button>
         <span class="divider"></span>
-        <h1>Operator</h1>
+        <h1>Chat</h1>
         <span class="grow"></span>
+        <button
+          class="icon-button"
+          data-work="pause"
+          id="pause"
+          hidden
+        ></button>
         <button class="icon-button" data-action="theme" id="theme"></button>
         <span class="divider"></span>
         <button
@@ -67,6 +80,7 @@
         </button>
       </header>
       <section id="chat" aria-label="Chat">
+        <div id="session" hidden></div>
         <div id="scroll">
           <div id="welcome" hidden>
             <div id="art"></div>

@@ -28,12 +28,12 @@ const labels = {
   browser: "Browser automation",
   headed: "Show browser window",
   desktop: "Desktop control",
-  vision: "Share screenshots with models",
+  services: "Authenticated services",
 };
 const actions = {
   files: ["list", "read", "write"],
   terminal: ["shell", "script"],
-  browser: ["browser.navigate"],
+  browser: ["browser.navigate", "service.get"],
   desktop: [
     "desktop.capture",
     "desktop.move",
@@ -146,7 +146,7 @@ async function refresh() {
     state = next;
     thread = next.thread;
     $("#live").className = "online";
-    $("#live").textContent = "Connected";
+    $("#live").textContent = next.paused ? "Paused" : "Connected";
     render();
   } catch (error) {
     $("#live").className = "";
@@ -182,6 +182,11 @@ function render() {
     if (active) $("h1").textContent = a.dataset.view;
   }
   $("#count").textContent = pending.length + legacy.length || "";
+  const control = $("#pause");
+  control.hidden = false;
+  control.title = state.paused ? "Resume operator" : "Pause operator";
+  control.setAttribute("aria-label", control.title);
+  html(control, icon(state.paused ? "play" : "pause"));
   $("#stop").classList.toggle("running", !!busy);
   html(
     $("#history"),
@@ -195,15 +200,33 @@ function render() {
   $("#chat").hidden = view !== "/";
   $("#view").hidden = view === "/";
   if (view !== "/") {
+    if (dragged) return;
     const content =
-      view === "/models"
-        ? modelView()
-        : view === "/settings"
-          ? settingsView()
-          : approvalView();
-    html($("#view"), `<div class="page">${content}</div>`);
+      view === "/kanban"
+        ? boardView()
+        : view === "/skills"
+          ? skillsView()
+          : view === "/models"
+            ? modelView()
+            : view === "/settings"
+              ? settingsView()
+              : approvalView();
+    const left = $(".board")?.scrollLeft || 0;
+    html(
+      $("#view"),
+      `<div class="page ${view === "/kanban" ? "wide" : ""}">${content}</div>`,
+    );
+    if ($(".board")) $(".board").scrollLeft = left;
     return;
   }
+  $("#session").hidden = !messages.length;
+  html(
+    $("#session"),
+    `<small>Session #${thread}</small><span class="grow"></span>
+    <button class="plain" data-work="record" ${busy || !messages.some((m) => m.verification) ? "disabled" : ""}>${icon("workflow")}Save skill</button>
+    <a download href="/operator/trace/${thread}.md" title="Export Markdown">Markdown</a>
+    <a download href="/operator/trace/${thread}.json" title="Export JSON">JSON</a>`,
+  );
   const enabled = models.filter((m) => m.enabled);
   const ready = enabled.length > 0;
   $("#welcome").hidden = messages.length > 0;
@@ -226,13 +249,13 @@ function render() {
   html(
     $("#permission"),
     icon("shield-check") +
-      (p.browser || p.desktop || p.execution
+      (p.browser || p.desktop || p.execution || p.services
         ? "Ask first"
         : p.read
           ? "Read only"
           : "Chat only"),
   );
-  $("#send").disabled = !!busy || !$("#prompt").value.trim();
+  $("#send").disabled = state.paused || !!busy || !$("#prompt").value.trim();
   const scroll = $("#scroll");
   const near =
     scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 110;
@@ -253,14 +276,21 @@ function decisions(id, old = false) {
     <button class="primary" data-decision="approve" data-id="${esc(id)}" data-legacy="${old}">Approve</button></footer>`;
 }
 function args(text) {
-  return `<pre>${esc(JSON.stringify(JSON.parse(text), null, 2))}</pre>`;
+  try {
+    return `<pre>${esc(JSON.stringify(JSON.parse(text), null, 2))}</pre>`;
+  } catch {
+    return "<pre>Arguments unavailable after redaction</pre>";
+  }
 }
 function bubble(m) {
   if (m.role === "tool")
     return `<div class="inline">${icon("terminal")}<b>${esc(m.tool)}</b><small>${esc(m.state || m.model)}${m.via ? " · " + esc(m.via) : ""}</small></div>
     ${args(m.arguments)}<div class="output">${esc(m.body)}</div>
+    ${m.verification ? `<small class="verified">${icon("check")}Verified · ${esc(m.verification)}</small>` : ""}
     ${m.screenshot ? `<img src="/operator/image/${m.id}" data-image="${m.id}" alt="Screenshot after ${esc(m.tool)}">` : ""}
     ${m.state === "pending" ? `<small>${esc(m.risk)}</small>${decisions(m.action_id)}` : ""}`;
+  if (m.role === "user")
+    return `${esc(m.body)}<button class="plain promote" data-goal="${m.id}">${icon("columns-3")}${state.cards.some((c) => c.trace === m.id || c.source === "goal:" + m.id) ? "Open on board" : "Add to Kanban"}</button>`;
   if (m.role !== "assistant") return esc(m.body);
   return `<div class="byline"><img src="/logo.svg" width="18" alt="">Operator<small>${esc(m.model)}</small></div><div class="content">${esc(m.body || "Thinking…").replace(/```\w*\n([\s\S]*?)```/g, "<pre>$1</pre>")}</div>`;
 }
@@ -273,9 +303,20 @@ function approvalView() {
   for (const a of state.legacy)
     cards.push(`<article class="approval"><h3>${esc(a.proposed_action)}</h3>
     <small>${esc(a.risk_level)} risk · ${esc(a.tier)}</small><p>${esc(a.source_evidence)}</p><p>${esc(a.recommended_decision)}</p>${decisions(a.action_id, true)}</article>`);
-  return cards.length
-    ? `<h2>Pending approvals</h2>${cards.join("")}`
-    : `<div class="empty">${icon("shield-check")}<h3>No pending approvals</h3><p>Actions that need your permission will appear here.</p></div>`;
+  const approved = state.approved
+    .map(
+      (a) =>
+        `<div class="row"><div><strong>${esc(a.proposed_action)}</strong><small>${esc(a.outcome)}</small></div><button data-brief="${a.action_id}">${state.cards.some((c) => c.source === "brief:" + a.action_id) ? "Open on board" : "Add to Kanban"}</button></div>`,
+    )
+    .join("");
+  return (
+    (cards.length
+      ? `<h2>Pending approvals</h2>${cards.join("")}`
+      : approved
+        ? ""
+        : `<div class="empty">${icon("shield-check")}<h3>No pending approvals</h3><p>Actions that need your permission will appear here.</p></div>`) +
+    (approved ? `<h3 class="group">Approved brief items</h3>${approved}` : "")
+  );
 }
 function toggle(key, name, on) {
   return `<button type="button" class="switch" role="switch" aria-label="${esc(name)}" aria-checked="${!!on}" data-toggle="${esc(key)}"></button>`;
@@ -309,19 +350,25 @@ function settingsView() {
     headed: "Keep the automated browser visible during a task.",
     desktop:
       "Approve screen capture, mouse and keyboard actions. Input starts after 3 seconds.",
-    vision:
-      "Include the last screenshot in the next model request, including failover.",
+    services:
+      "Approve a GET to a fixed host endpoint. Only its status returns to chat.",
   };
   return `<h2>Settings</h2><h3 class="group">Appearance</h3><div class="row"><strong>Theme</strong><span class="grow"></span>
     <div class="segments">${["system", "light", "dark"].map((k) => `<button data-theme-choice="${k}" class="${p.theme === k ? "selected" : ""}">${k[0].toUpperCase() + k.slice(1)}</button>`).join("")}</div></div>
     <h3 class="group">Computer use</h3><p>Tool text returns to enabled models during chat. Stop a turn with Ctrl + Shift + F12.</p>
+    <div class="row"><div><strong>Execution policy</strong><small>${p.backend === "sandbox_workspace" ? "Workspace sandbox" : "Local desktop"} · Screenshots stay local</small></div><button data-work="policy">Edit policy</button></div>
+    <div class="row"><div><strong>Memory</strong><small>Review sources, confidence and saved notes.</small></div><button data-work="memory">Review memory</button></div>
     ${Object.keys(labels)
       .map(
         (k) =>
           `<div class="row"><div><strong>${labels[k]}</strong><small>${esc(help[k])}</small></div>${toggle(k, labels[k], p[k])}</div>`,
       )
       .join("")}
-    <h3 class="group">Phone approvals</h3>${["email", "sms"]
+    <h3 class="group">Phone approvals</h3>
+    <div class="row"><div><strong>Remote steering</strong><small>Accept status, pause, resume and task commands from configured senders. Email requires a steering token.</small></div>${toggle("steering", "Remote steering", p.steering)}</div>${[
+      "email",
+      "sms",
+    ]
       .map((channel) => {
         const c = state.phone[channel];
         return `<div class="row"><div><strong>${channel === "sms" ? "SMS · Twilio" : "Email · SMTP & IMAP"}</strong>
@@ -362,6 +409,12 @@ function form(title, content, submit, button = "Save") {
     }
   };
   if (!dialog.open) dialog.showModal();
+  else
+    form
+      .querySelector(
+        ".presets .selected, #tool, input, select, textarea, button",
+      )
+      ?.focus({ preventScroll: true });
 }
 let backdrop = false;
 function outside(e) {
@@ -385,6 +438,7 @@ dialog.addEventListener("click", (e) => {
   backdrop = false;
 });
 dialog.addEventListener("close", () => {
+  backdrop = false;
   if (!dialog.open) dialog.replaceChildren();
 });
 
@@ -504,7 +558,9 @@ function quick(group, selected = actions[group][0]) {
     desktop:
       "Desktop input starts 3 seconds after approval. Switch focus to the target app.",
     browser:
-      "Open an address and capture its text and screenshot. Use chat for multi-step browsing.",
+      selected === "service.get"
+        ? "Enter a configured service alias. Credentials stay on the host."
+        : "Open an address and capture its text and screenshot. Use chat for multi-step browsing.",
   };
   form(
     group[0].toUpperCase() + group.slice(1),
@@ -544,7 +600,7 @@ async function send(data) {
 $("#composer").onsubmit = async (e) => {
   e.preventDefault();
   const prompt = $("#prompt").value.trim();
-  if (!prompt || !state || state.busy || submitting) return;
+  if (!prompt || !state || state.paused || state.busy || submitting) return;
   if (!state.models.some((m) => m.enabled))
     return state.models.length ? go("/models") : addModel();
   try {
@@ -554,7 +610,8 @@ $("#composer").onsubmit = async (e) => {
   }
 };
 $("#prompt").oninput = () =>
-  ($("#send").disabled = !!state?.busy || !$("#prompt").value.trim());
+  ($("#send").disabled =
+    state?.paused || !!state?.busy || !$("#prompt").value.trim());
 $("#prompt").onkeydown = (e) => {
   if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
     e.preventDefault();
@@ -586,6 +643,7 @@ document.addEventListener("click", async (event) => {
   if (!button || button.disabled || (button.form && button.type === "submit"))
     return;
   const d = button.dataset;
+  if (button.matches("a[download]")) return;
   if (button.matches("a")) {
     event.preventDefault();
     go(button.pathname);
@@ -595,6 +653,16 @@ document.addEventListener("click", async (event) => {
   if (d.action === "cancel") return dialog.close();
   if (!state || (d.provider && button.classList.contains("selected"))) return;
   try {
+    if (
+      d.work ||
+      d.card ||
+      d.create ||
+      d.goal ||
+      d.brief ||
+      d.fork ||
+      d.inspect
+    )
+      return await workspaceAction(d);
     if (d.action === "stop") return await halt();
     if (d.action === "add-model" || d.provider) return addModel(d.provider);
     if (d.action === "settings" || d.action === "models")
@@ -609,6 +677,7 @@ document.addEventListener("click", async (event) => {
     if (d.limits) return editLimits(d.limits);
     if (d.phone) return phone(d.phone);
     if (d.action === "new" || d.thread) {
+      if (dialog.open) dialog.close();
       thread = Number(d.thread || 0);
       $("#prompt").value = "";
       await refresh();

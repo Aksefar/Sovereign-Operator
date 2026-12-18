@@ -76,6 +76,35 @@ CREATE TABLE IF NOT EXISTS actions(
 );
 CREATE TABLE IF NOT EXISTS shortlist(finding TEXT PRIMARY KEY REFERENCES findings);
 CREATE TABLE IF NOT EXISTS staged(finding TEXT PRIMARY KEY REFERENCES findings, body TEXT);
+CREATE TABLE IF NOT EXISTS memories(
+ tier TEXT, subject TEXT, body TEXT NOT NULL, source TEXT NOT NULL, timestamp REAL,
+ confidence REAL CHECK(confidence BETWEEN 0 AND 1), PRIMARY KEY(tier,subject)
+);
+CREATE TABLE IF NOT EXISTS skills(
+ id INTEGER PRIMARY KEY, name TEXT NOT NULL COLLATE NOCASE, version INTEGER NOT NULL,
+ parent INTEGER REFERENCES skills, session INTEGER REFERENCES conversations,
+ manifest TEXT NOT NULL, created REAL NOT NULL, UNIQUE(name,version)
+);
+CREATE TABLE IF NOT EXISTS mcp_servers(name TEXT PRIMARY KEY, url TEXT UNIQUE NOT NULL);
+CREATE TABLE IF NOT EXISTS turns(
+ id INTEGER PRIMARY KEY REFERENCES messages, session INTEGER REFERENCES conversations,
+ state TEXT NOT NULL, ended REAL, receipt TEXT, skill INTEGER REFERENCES skills
+);
+CREATE TABLE IF NOT EXISTS checks(
+ message INTEGER PRIMARY KEY REFERENCES messages, trace INTEGER NOT NULL REFERENCES turns,
+ kind TEXT NOT NULL, digest TEXT NOT NULL, checked REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS checks_trace ON checks(trace);
+CREATE TABLE IF NOT EXISTS cards(
+ id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL, state TEXT NOT NULL,
+ priority TEXT NOT NULL, tags TEXT NOT NULL, updated REAL NOT NULL, trace INTEGER UNIQUE REFERENCES turns,
+ source TEXT UNIQUE, run_id INTEGER REFERENCES runs, receipt TEXT,
+ CHECK(state IN ('backlog','queued','in_progress','awaiting_approval','done','blocked')),
+ CHECK(state!='done' OR length(coalesce(receipt,''))>0)
+);
+CREATE TABLE IF NOT EXISTS deliveries(
+ channel TEXT, identity TEXT, received REAL NOT NULL, PRIMARY KEY(channel,identity)
+);
 CREATE TABLE IF NOT EXISTS brief(id INTEGER PRIMARY KEY CHECK(id=1), created REAL, body TEXT);
 """
 
@@ -90,6 +119,10 @@ def connect(cfg, initialize=True):
     if initialize:
         db.execute("PRAGMA journal_mode=WAL")
         db.executescript(SCHEMA)
+        if db.execute("PRAGMA user_version").fetchone()[0] == 0:
+            from .kanban import backfill
+
+            backfill(db)
     return db
 
 
@@ -119,9 +152,18 @@ def usage(db, now):
 
 def status(db):
     result = dict(db.execute("SELECT * FROM scheduler").fetchone())
+    result["paused"] = bool(
+        db.execute(
+            """SELECT 1 FROM preferences WHERE name='paused' AND value='true'"""
+        ).fetchone()
+    )
     result["usage"] = usage(db, time.time())
     result["pending"] = db.execute(
         "SELECT COUNT(*) FROM actions JOIN eligible ON finding=key WHERE state='pending'"
+    ).fetchone()[0]
+    result["pending"] += db.execute(
+        "SELECT count(*) FROM requests WHERE state='pending' AND expires>?",
+        (time.time(),),
     ).fetchone()[0]
     result["recent"] = [
         dict(r) for r in db.execute("SELECT * FROM runs ORDER BY id DESC LIMIT 5")

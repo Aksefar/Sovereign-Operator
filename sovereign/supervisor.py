@@ -8,13 +8,16 @@ import sys
 import threading
 import time
 from contextlib import closing
-from functools import partial
 
+from . import kanban
 from .briefing import brief, directive
 from .builder import build, review_proof
 from .config import effective
 from .inputs import has_sources
+from .memory import remember
 from .policy import enqueue
+from .preferences import get, put
+from .privacy import redact
 from .registry import sync
 from .router import infer
 from .store import connect, day, sync_sources, usage, write
@@ -41,6 +44,8 @@ class Paused(RuntimeError):
 
 def claim(db, cfg, scheduled):
     with write(db):
+        if get(db, "paused", False):
+            raise Paused("Paused by operator")
         now = time.time()
         state = db.execute("SELECT * FROM scheduler").fetchone()
         if db.execute("SELECT 1 FROM runs WHERE status='running'").fetchone():
@@ -50,6 +55,7 @@ def claim(db, cfg, scheduled):
                 "UPDATE tasks SET state='failed',updated=? WHERE state IN ('running','queued')",
                 (now,),
             )
+            kanban.failed_jobs(db)
             db.execute("""UPDATE routes SET outcome='interrupted'
                 WHERE outcome='reserved' AND run_id IN (SELECT id FROM runs WHERE status='running')""")
             db.execute(
@@ -68,6 +74,7 @@ def claim(db, cfg, scheduled):
         run = db.execute(
             "INSERT INTO runs(started,status) VALUES(?,'running')", (now,)
         ).lastrowid
+        put(db, "cycle_epoch", get(db, "stop_epoch", 0))
         db.execute("UPDATE scheduler SET heartbeat=?", (now,))
         return run
 
@@ -89,6 +96,7 @@ def finish(db, cfg, run, state, detail):
             AND state IN ('running','queued')""",
             (now, run),
         )
+        kanban.failed_jobs(db)
         failures = (
             db.execute("SELECT failures FROM scheduler").fetchone()[0] + 1
             if state == "failed"
@@ -118,20 +126,41 @@ def execute(db, cfg, run, stop):
     added = pending = 0
     state = "ok"
     try:
+        epoch = get(db, "cycle_epoch", 0)
+
+        def cancelled():
+            return (
+                (stop and stop.is_set())
+                or get(db, "paused", False)
+                or get(db, "stop_epoch", 0) != epoch
+            )
+
         # Goal -> matching leads -> analysis -> tested proof -> draft -> decisions.
         sync(db, cfg)
-        ask = partial(infer, cfg, db, run=run, stop=stop)
+
+        class CycleStop:
+            def is_set(self):
+                return cancelled()
+
+        def ask(*args, **kwargs):
+            return infer(cfg, db, *args, **kwargs, run=run, stop=CycleStop())
+
+        if cancelled():
+            return finish(db, cfg, run, "interrupted", "Stop requested")
         eligible, candidates = hunt(cfg, db)
         with write(db):
             touch(db, run)
             sync_sources(db, cfg, eligible)
+            kanban.sync_eligibility(db)
             db.executemany(
                 "INSERT INTO tasks VALUES(?,?,?,'queued',?)",
                 [(run, key, lead["title"], time.time()) for key, _, lead in candidates],
             )
+            for key, _, lead in candidates:
+                kanban.schedule(db, key, lead["title"], "queued", run)
             brief(db, cfg)
         for key, goal, lead in candidates:
-            if stop and stop.is_set():
+            if cancelled():
                 state = "interrupted"
                 break
             with write(db):
@@ -140,11 +169,15 @@ def execute(db, cfg, run, stop):
                     "UPDATE tasks SET state='running',updated=? WHERE run_id=? AND key=?",
                     (time.time(), run, key),
                 )
+                kanban.schedule(db, key, lead["title"], "in_progress", run)
             lead = dict(lead, goal=goal)
             match = assess_match(lead, ask)
             note = analyze(lead, ask, match)
+            if cancelled():
+                state = "interrupted"
+                break
             proof = build(cfg, key, lead)
-            if stop and stop.is_set():
+            if cancelled():
                 state = "interrupted"
                 break
             with write(db):
@@ -156,7 +189,7 @@ def execute(db, cfg, run, stop):
             next_step = directive(lead, note, ask)
             if next_step:
                 note += " Suggested check (unverified) — " + next_step
-            if stop and stop.is_set():
+            if cancelled():
                 state = "interrupted"
                 break
             with write(db):
@@ -165,7 +198,13 @@ def execute(db, cfg, run, stop):
                     "INSERT INTO findings VALUES(?,?,?,?,?,?,?,?)",
                     (key, run, goal, json.dumps(lead), note, pitch, proof, time.time()),
                 )
+                if cancelled():
+                    raise Paused("Stop requested")
                 enqueue(db, key, lead, note, pitch)
+                kanban.schedule(db, key, lead["title"], "awaiting_approval", run)
+                remember(
+                    db, "entities_facts", key, lead["evidence"], "finding:" + key, 0.5
+                )
                 db.execute(
                     "UPDATE tasks SET state='awaiting_approval',updated=? WHERE run_id=? AND key=?",
                     (time.time(), run, key),
@@ -178,7 +217,7 @@ def execute(db, cfg, run, stop):
         )
         return detail + "\n" + finish(db, cfg, run, state, detail)
     except ERRORS as exc:
-        finish(db, cfg, run, "failed", f"{type(exc).__name__} {str(exc)[:300]}")
+        finish(db, cfg, run, "failed", redact(f"{type(exc).__name__} {exc}")[:300])
         raise
 
 
@@ -193,7 +232,7 @@ def background_cycle(db, cfg, stop, *, scheduled=False):
                 result = execute(worker_db, cfg, run, stop)
                 print(result.splitlines()[0], flush=True)
             except ERRORS as exc:
-                print(f"Cycle error — {exc}", file=sys.stderr, flush=True)
+                print(redact(f"Cycle error — {exc}"), file=sys.stderr, flush=True)
 
     thread = threading.Thread(target=work, name=f"cycle-{run}")
     thread.start()
@@ -220,7 +259,7 @@ def daemon(db, cfg, stop):
             except Paused:
                 pass
             except ERRORS as exc:
-                print(f"Cycle error — {exc}", file=sys.stderr, flush=True)
+                print(redact(f"Cycle error — {exc}"), file=sys.stderr, flush=True)
             stop.wait(5)
     finally:
         stop.set()
