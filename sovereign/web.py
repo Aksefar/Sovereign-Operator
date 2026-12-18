@@ -38,6 +38,7 @@ def server(cfg, port, stop=None):
 
     class Cockpit(ThreadingHTTPServer):
         operator: Operator
+        listeners: list[threading.Thread]
         daemon_threads = False
         allow_reuse_address = True
         worker = None
@@ -57,6 +58,8 @@ def server(cfg, port, stop=None):
             super().server_close()
             if self.worker:
                 self.worker.join()
+            if hasattr(self, "listeners"):
+                gateway.shutdown(stop, self.listeners)
 
     class Handler(BaseHTTPRequestHandler):
         server: Cockpit
@@ -247,5 +250,5 @@ def server(cfg, port, stop=None):
 
     httpd = Cockpit(("127.0.0.1", port), Handler)
     httpd.operator = Operator(cfg)
-    gateway.start(cfg, stop, httpd.operator)
+    httpd.listeners = gateway.start(cfg, stop, httpd.operator)
     return httpd

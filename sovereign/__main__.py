@@ -215,8 +215,11 @@ def main():
             case "run-once":
                 print(cycle(db, cfg, stop=stop))
             case "daemon":
-                gateway.start(cfg, stop)
-                daemon(db, cfg, stop)
+                listeners = gateway.start(cfg, stop)
+                try:
+                    daemon(db, cfg, stop)
+                finally:
+                    gateway.shutdown(stop, listeners)
             case "init":
                 print("SQLite initialized. No credentials required for offline mode.")
             case "desktop":

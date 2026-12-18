@@ -349,6 +349,12 @@ class Workflows(Workspace):
 class Gateway(Workspace):
     populated = False
 
+    def test_server_joins_gateway_workers_before_returning(self):
+        with server(self.cfg, 0) as httpd:
+            self.assertEqual(len(httpd.listeners), len(phone.FIELDS) + 1)
+            self.assertTrue(all(worker.is_alive() for worker in httpd.listeners))
+        self.assertFalse(any(worker.is_alive() for worker in httpd.listeners))
+
     def test_parser_and_codes(self):
         for invalid in (
             "status now",

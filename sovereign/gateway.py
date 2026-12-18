@@ -94,7 +94,7 @@ def bridge(db, body, headers):
     return command(db, body.decode(), "bridge", expected)
 
 
-def poll(db, channel):
+def poll(db, channel, stop=None):
     data = phone.config(db, channel)
     secret = phone.credential(channel, data)
     if not secret or not get(db, "steering"):
@@ -105,6 +105,8 @@ def poll(db, channel):
     for uid, received, text in sorted(
         phone.inbox(channel, data, secret, envelopes=True), key=lambda m: m[1]
     ):
+        if stop and stop.is_set():
+            return
         if not uid or not since <= received <= time.time() + 30:
             continue
         if approvals.parse_reply(text):
@@ -129,7 +131,7 @@ def start(cfg, stop, operator=None):
         with closing(connect(cfg, False)) as db:
             while not stop.is_set():
                 try:
-                    poll(db, channel)
+                    poll(db, channel, stop)
                 except Exception:
                     data = phone.config(db, channel)
                     if data.get("key"):
@@ -145,9 +147,25 @@ def start(cfg, stop, operator=None):
                     if operator.thread and get(db, "stop_epoch", 0) != operator.epoch:
                         operator.stop.set()
 
-    for channel in phone.FIELDS:
+    workers = [
         threading.Thread(
             target=listen, args=(channel,), daemon=True, name="steering-" + channel
-        ).start()
+        )
+        for channel in phone.FIELDS
+    ]
     if operator:
-        threading.Thread(target=monitor, daemon=True, name="operator-control").start()
+        workers.append(
+            threading.Thread(target=monitor, daemon=True, name="operator-control")
+        )
+    for worker in workers:
+        worker.start()
+    return workers
+
+
+def shutdown(stop, workers):
+    """Let listeners close SQLite before their workspace is released."""
+    stop.set()
+    # Remote mail servers may still be responding. Bound total shutdown time.
+    deadline = time.monotonic() + 2
+    for worker in workers:
+        worker.join(max(0, deadline - time.monotonic()))

@@ -167,28 +167,25 @@ def command(root, cmd, data, stop):
                 proc.kill()
 
 
+def windows_command(action):
+    # Run only fixed operations in an isolated interpreter. No PowerShell
+    # startup or profile, and no workspace paths or file contents in code.
+    scripts = {
+        "pwd": "print(os.getcwd())",
+        "ls": "print(*sorted(os.listdir()), sep=chr(10))",
+        "cat": "sys.stdout.buffer.write(data)",
+        "wc": "print(data.count(b'\\n'), len(data.split()), len(data))",
+        "head": "sys.stdout.buffer.writelines(data.splitlines(True)[:10])",
+        "tail": "sys.stdout.buffer.writelines(data.splitlines(True)[-10:])",
+        "sort": "sys.stdout.buffer.writelines(line+b'\\n' for line in sorted(data.splitlines()))",
+    }
+    script = "import os, sys\ndata = sys.stdin.buffer.read()\n" + scripts[action]
+    return [sys.executable, "-I", "-S", "-X", "utf8", "-c", script]
+
+
 def shell(root, action, data, stop):
     if os.name == "nt":
-        scripts = {
-            "pwd": "Get-Location | Select-Object -ExpandProperty Path",
-            "ls": "Get-ChildItem -Name",
-            "cat": "$input",
-            "wc": "$input | Measure-Object -Line -Word -Character",
-            "head": "$input | Select-Object -First 10",
-            "tail": "$input | Select-Object -Last 10",
-            "sort": "$input | Sort-Object",
-        }
-        program = (
-            Path(os.environ["SystemRoot"])
-            / "System32/WindowsPowerShell/v1.0/powershell.exe"
-        )
-        cmd = [
-            program,
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            "@([Console]::In.ReadToEnd() -split '\\n') | & { " + scripts[action] + " }",
-        ]
+        cmd = windows_command(action)
     else:
         cmd = [shutil.which(action, path=os.defpath) or "/usr/bin/" + action]
     return command(root, cmd, data, stop)
