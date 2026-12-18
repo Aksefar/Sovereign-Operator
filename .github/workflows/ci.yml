@@ -7,6 +7,7 @@ permissions:
 jobs:
   checks:
     strategy:
+      fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
         python: ["3.11", "3.13"]
@@ -28,6 +29,14 @@ jobs:
         run: |
           node --check sovereign/static/app.js
           node --check sovereign/static/workspace.js
+      - name: Install Qt WebEngine and Chromium system libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libegl1 libgl1 libgbm1 libxcb-cursor0 libxcb-dri3-0 libxkbcommon-x11-0 \
+            libxkbfile1 libxtst6 libxcomposite1 libxdamage1 libxrandr2 libnss3 \
+            libasound2t64 libatk-bridge2.0-0t64 libcups2t64 libpango-1.0-0 libcairo2
       - name: Check Unix scripts
         if: runner.os == 'Linux'
         run: |
