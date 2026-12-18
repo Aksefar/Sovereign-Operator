@@ -4,6 +4,7 @@ import hashlib
 import re
 import secrets
 import time
+from contextlib import nullcontext
 
 from .store import write
 
@@ -42,7 +43,7 @@ def decide(db, action_id, decision, via="local", code=None):
     if decision not in ("approve", "reject"):
         raise ValueError("Invalid decision")
     now = time.time()
-    with write(db):
+    with nullcontext() if db.in_transaction else write(db):
         changed = db.execute(
             """UPDATE requests SET state=?,via=?,decided=?,digest=NULL
             WHERE state='pending' AND expires>? AND action_id=? AND (?='local' OR digest=?)""",
@@ -76,7 +77,8 @@ def parse_reply(text):
         r"(APPROVE|REJECT)[ \t]+([0-9A-F]{12})", lines[0].strip(), re.I | re.ASCII
     )
     if not match or any(
-        re.match(r"\s*(approve|reject)\b", line, re.I) for line in lines[1:]
+        re.match(r"\s*(approve|reject|task|pause|resume|status)\b", line, re.I)
+        for line in lines[1:]
     ):
         return None
     return match[1].lower(), match[2].upper()

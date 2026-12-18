@@ -5,9 +5,11 @@ import os
 import re
 import secrets
 from hashlib import sha256
+from typing import Any
 from urllib.parse import urlsplit
 
 from .config import env_path
+from .privacy import credential_names, redact
 from .store import write
 
 PROVIDERS = {
@@ -20,7 +22,7 @@ OFFICIAL_KEYS = {"openai": "OPENAI_API_KEY", "anthropic": "ANTHROPIC_API_KEY"}
 TIERS = ("fast", "balanced", "frontier")
 TASKS = ("classification", "research", "coding", "reasoning", "drafting")
 LOCAL = ("localhost", "127.0.0.1", "::1")
-DEFAULTS = dict(
+DEFAULTS: dict[str, Any] = dict(
     base_url="",
     provider_label="",
     api_key_env="",
@@ -102,6 +104,11 @@ def normalize(spec, *, web=False):
     # A browser must never be able to forward an arbitrary process secret to a URL.
     if web and key and key != official and os.getenv(key + "_BASE_URL") != base:
         raise ValueError("Pin the custom credential destination in the web environment")
+    if key:
+        credential_names.add(key)
+    for field in ("model_name", "provider_label", "id", "base_url"):
+        if redact(m[field]) != m[field]:
+            raise ValueError("Credentials are not allowed in model metadata")
     return m
 
 
@@ -164,6 +171,10 @@ def sync(db, cfg):
     specs = from_file(cfg)
     source = "yaml" if specs is not None else "legacy"
     with write(db):
+        credential_names.update(
+            json.loads(row[0])["api_key_env"]
+            for row in db.execute("SELECT spec FROM models WHERE source='managed'")
+        )
         managed = {
             r[0] for r in db.execute("SELECT id FROM models WHERE source='managed'")
         }
@@ -228,6 +239,11 @@ def add(db, spec, *, web=False, secret=None):
     if secret and spec.get("api_key_env"):
         raise ValueError("Use one credential source")
     m = normalize(spec, web=web)
+    if secret and any(
+        secret in m[field]
+        for field in ("model_name", "id", "base_url", "provider_label")
+    ):
+        raise ValueError("Credentials are not allowed in model metadata")
     with write(db):
         db.execute("DELETE FROM models WHERE source='legacy'")
         if db.execute("SELECT 1 FROM models WHERE id=?", (m["id"],)).fetchone():

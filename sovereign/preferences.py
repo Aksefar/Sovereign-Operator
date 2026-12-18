@@ -2,6 +2,7 @@
 
 import json
 
+from .memory import remember
 from .store import write
 
 DEFAULTS = dict(
@@ -11,7 +12,11 @@ DEFAULTS = dict(
     browser=False,
     headed=False,
     desktop=False,
-    vision=False,
+    backend="local_desktop",
+    apps="",
+    hosts="",
+    services=False,
+    steering=False,
 )
 
 
@@ -38,8 +43,24 @@ def configure(db, fields):
             if name == "theme":
                 if value not in ("light", "dark", "system"):
                     raise ValueError("Invalid theme")
+            elif name == "backend":
+                if value not in ("local_desktop", "sandbox_workspace"):
+                    raise ValueError("Invalid backend")
+            elif name in ("apps", "hosts"):
+                if len(value) > 1024 or any(c in value for c in "/\\*;"):
+                    raise ValueError("Use exact app names or hosts")
+                value = ", ".join(
+                    dict.fromkeys(
+                        v.strip().casefold() for v in value.split(",") if v.strip()
+                    )
+                )
             elif value in ("true", "false"):
                 value = value == "true"
             else:
                 raise ValueError("Invalid permission")
+            if name == "steering" and value and not get(db, "steering"):
+                import time
+
+                put(db, "steering_since", time.time())
             put(db, name, value)
+            remember(db, "preferences", name, str(value), "settings")

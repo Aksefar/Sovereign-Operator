@@ -41,7 +41,7 @@ def smoke():
 
                 window.centralWidget().page().runJavaScript(
                     """(() => {
-                        if (document.querySelector('h1')?.textContent !== 'Operator'
+                        if (document.querySelector('h1')?.textContent !== 'Chat'
                             || document.querySelector('#live')?.textContent !== 'Connected') return false;
                         document.querySelector('[data-action="add-model"]')?.click();
                         return Boolean(document.querySelector('dialog[open] input[type="password"]'));

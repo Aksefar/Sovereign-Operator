@@ -1,4 +1,4 @@
-"""Outbound TLS only. Poll the configured sender while a live request is pending."""
+"""Outbound TLS adapters for live approval codes and opt-in steering."""
 
 import base64
 import imaplib
@@ -13,6 +13,7 @@ from contextlib import closing
 from email import policy
 from email.message import EmailMessage
 from email.parser import BytesParser
+from email.utils import parsedate_to_datetime
 from urllib.parse import urlencode
 from urllib.request import Request, build_opener
 
@@ -101,6 +102,7 @@ def configure(db, fields):
                 raise ToolError(
                     "Re-enter your password or token when changing the destination."
                 )
+        data["connected"] = time.time()
         put(db, channel, data)
 
 
@@ -133,7 +135,7 @@ def send(channel, data, secret, body):
     msg["Subject"] = (
         "Sovereign Operator · Approval"
         if "action_id" in body
-        else "Sovereign Operator · Test"
+        else "Sovereign Operator · Update"
     )
     msg.set_content(body)
     ctx = ssl.create_default_context()
@@ -159,10 +161,12 @@ def mail_text(raw, sender):
     return body.get_content() if body else ""
 
 
-def inbox(channel, data, secret):
+def inbox(channel, data, secret, *, envelopes=False):
     if channel == "sms":
         return [
-            m["body"]
+            (m.get("sid"), parsedate_to_datetime(m["date_sent"]).timestamp(), m["body"])
+            if envelopes
+            else m["body"]
             for m in twilio(data, secret)["messages"]
             if m.get("direction") == "inbound"
             and m.get("from") == data["recipient"]
@@ -177,18 +181,29 @@ def inbox(channel, data, secret):
     ) as mail:
         mail.login(data["account"], secret)
         mail.select("INBOX", readonly=True)
-        status, ids = mail.uid("search", None, "FROM", '"' + data["recipient"] + '"')
+        status, ids = mail.uid("search", "FROM", '"' + data["recipient"] + '"')
         if status != "OK":
             raise ValueError("Inbox search failed")
         recent = ids[0].split()[-10:]
         if recent:
             status, items = mail.uid(
-                "fetch", b",".join(recent), "(BODY.PEEK[]<0.65536>)"
+                "fetch",
+                b",".join(recent).decode("ascii"),
+                "(UID INTERNALDATE BODY.PEEK[]<0.65536>)",
             )
             if status == "OK":
                 for item in reversed(items):
                     if isinstance(item, tuple):
-                        result.append(mail_text(item[1], data["recipient"]))
+                        text = mail_text(item[1], data["recipient"])
+                        if envelopes:
+                            date = imaplib.Internaldate2tuple(item[0])
+                            uid = re.search(rb"UID (\d+)", item[0])
+                            if date and uid:
+                                result.append(
+                                    (uid[1].decode(), time.mktime(date), text)
+                                )
+                        else:
+                            result.append(text)
     return result
 
 
@@ -255,8 +270,9 @@ def notify(cfg, db, action_id, body, stop):
                     record(conn, channel, data)
                 except Exception:
                     record(conn, channel, data, "Reply polling failed. Retrying…")
-                if stop.wait(10):
-                    break
+                for _ in range(40):
+                    if stop.wait(0.25) or not active():
+                        return
 
     for channel in FIELDS:
         data = config(db, channel)

@@ -7,6 +7,7 @@ import time
 from urllib.parse import urlsplit
 
 from .policy import autopilot
+from .privacy import clean_data, redact
 from .providers import ProviderError, complete
 from .registry import LOCAL, TASKS
 from .store import day, usage, write
@@ -93,7 +94,9 @@ def events(db, limit=30):
     ]
 
 
-def plan(db, cfg, task, complexity, charge, attempted=(), now=None):
+def plan(
+    db, cfg, task, complexity, charge, attempted=(), now=None, *, local_only=False
+):
     now = time.time() if now is None else now
     used = usage(db, now)
 
@@ -108,6 +111,8 @@ def plan(db, cfg, task, complexity, charge, attempted=(), now=None):
 
     options = []
     for m in sorted(roster(db, now, output_tokens=cfg.output_tokens), key=rank):
+        if local_only and urlsplit(m["base_url"]).hostname not in LOCAL:
+            continue
         if not m["enabled"] or m["id"] in attempted:
             continue
         reason = m["status"]
@@ -136,7 +141,7 @@ def preview(db, cfg, task, context_tokens, depth, retries):
     )
 
 
-def reserve(db, cfg, run, task, level, charge, attempted, chain):
+def reserve(db, cfg, run, task, level, charge, attempted, chain, *, local_only=False):
     with write(db):
         now = time.time()
         if run is not None:
@@ -146,7 +151,9 @@ def reserve(db, cfg, run, task, level, charge, attempted, chain):
                 raise RuntimeError("Lost worker lease")
             db.execute("UPDATE scheduler SET heartbeat=?", (now,))
         selected = None
-        for model in plan(db, cfg, task, level, charge, attempted, now):
+        for model in plan(
+            db, cfg, task, level, charge, attempted, now, local_only=local_only
+        ):
             if model["reason"] == "ready":
                 selected = model
                 break
@@ -218,16 +225,22 @@ def settle(db, m, route_id, counts, error):
 
 
 @autopilot
-def infer(cfg, db, task, instruction, facts, *, depth, run=None, stop=None):
-    prompt = PREFIX + instruction + "\n" + json.dumps(facts, ensure_ascii=False)
+def infer(
+    cfg, db, task, instruction, facts, *, depth, run=None, stop=None, local_only=False
+):
+    prompt = redact(
+        PREFIX + instruction + "\n" + json.dumps(clean_data(facts), ensure_ascii=False)
+    )
     size = len(prompt.encode())
     charge = size + 256 + cfg.output_tokens
-    attempted = set()
-    chain = []
+    attempted: set[str] = set()
+    chain: list[str] = []
     retries = 0
     while not (stop and stop.is_set()):
         level = classify(task, (size + 3) // 4, depth, retries)
-        m, rid = reserve(db, cfg, run, task, level, charge, attempted, chain)
+        m, rid = reserve(
+            db, cfg, run, task, level, charge, attempted, chain, local_only=local_only
+        )
         if not m:
             return None
         try:
@@ -247,7 +260,7 @@ def infer(cfg, db, task, instruction, facts, *, depth, run=None, stop=None):
             error = ProviderError(type(exc).__name__)
         else:
             settle(db, m, rid, counts, None)
-            return text
+            return redact(text)
         settle(db, m, rid, None, error)
         chain.append(f"{m['id']} ({error.reason})")
         attempted.add(m["id"])
@@ -284,13 +297,15 @@ def chat(db, cfg, system, messages, kind, emit, stop, image=None):
     from .stream import ERRORS, stream
     from .tools import check
 
+    system = redact(system)
+    messages = clean_data(messages)
     task, level = kind
     charge = len(system.encode()) + sum(
         len(item["content"].encode()) + 24 for item in messages
     )
     charge += cfg.output_tokens + 256 + (4096 if image else 0)
-    attempted = set()
-    chain = []
+    attempted: set[str] = set()
+    chain: list[str] = []
     while True:
         check(stop)
         m, rid = reserve(db, cfg, None, task, level, charge, attempted, chain)
@@ -301,7 +316,7 @@ def chat(db, cfg, system, messages, kind, emit, stop, image=None):
             )
 
         def publish(text, model=m["model_name"]):
-            emit(text, model)
+            emit(redact(text), redact(model))
 
         try:
             publish("")
@@ -316,7 +331,7 @@ def chat(db, cfg, system, messages, kind, emit, stop, image=None):
         else:
             settle(db, m, rid, counts, None)
             check(stop)
-            return text, m["model_name"]
+            return redact(text), redact(m["model_name"])
         settle(db, m, rid, None, error)
         chain.append(f"{m['model_name']} ({error.reason})")
         attempted.add(m["id"])

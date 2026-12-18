@@ -7,10 +7,12 @@ import os
 import queue
 import threading
 import time
+from typing import Any
 from urllib.error import HTTPError
 from urllib.parse import urlsplit
 from urllib.request import ProxyHandler, Request, build_opener
 
+from .privacy import clean_data, redact
 from .providers import NoRedirect, ProviderError, auth, decode
 from .registry import LOCAL
 from .tools import check
@@ -19,7 +21,8 @@ from .tools import check
 def payload(m, system, messages, limit, image=None):
     provider = m["provider"]
     prefix = "" if urlsplit(m["base_url"]).path else "/v1"
-    messages = [dict(item) for item in messages]
+    system = redact(system)
+    messages = clean_data(messages)
     data = dict(model=m["model_name"], messages=messages, stream=True)
     if provider == "anthropic":
         path = prefix + "/messages"
@@ -90,7 +93,7 @@ def chunks(provider, obj, usage):
 
 def stream(m, system, messages, cfg, emit, stop, image=None):
     """Keep control of the turn even while the provider is blocked in a socket read."""
-    updates = queue.Queue(maxsize=8)
+    updates: queue.Queue = queue.Queue(maxsize=8)
 
     def push(item):
         while not stop.is_set():
@@ -140,7 +143,7 @@ def receive(m, system, messages, cfg, emit, stop, image):
             decode(exc)
     with response:
         total = 0
-        usage = {}
+        usage: dict[str, Any] = {}
         text = ""
         key = os.getenv(m["api_key_env"]) if m["api_key_env"] else None
         finished = False
@@ -171,7 +174,7 @@ def receive(m, system, messages, cfg, emit, stop, image):
                 if key:
                     text = text.replace(key, "••••••••")
                 if not text.lstrip().startswith(("{", "```json")):
-                    emit(text)
+                    emit(redact(text))
         if (
             not text.strip()
             or (sse and not finished)
@@ -183,10 +186,16 @@ def receive(m, system, messages, cfg, emit, stop, image):
         if m["provider"] == "anthropic"
         else ("prompt_tokens", "completion_tokens")
     )
-    counts = tuple(usage.get(k) for k in fields)
-    if not all(type(n) is int and 0 <= n <= 10**9 for n in counts) or not sum(counts):
-        counts = None
-    return text, counts
+    prompt, completion = (usage.get(k) for k in fields)
+    if (
+        type(prompt) is int
+        and type(completion) is int
+        and 0 <= prompt <= 10**9
+        and 0 <= completion <= 10**9
+        and prompt + completion
+    ):
+        return redact(text), (prompt, completion)
+    return redact(text), None
 
 
 ERRORS = (

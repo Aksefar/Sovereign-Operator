@@ -5,6 +5,7 @@ from enum import StrEnum
 from functools import wraps
 from hashlib import sha256
 
+from . import kanban
 from .store import write
 
 
@@ -131,6 +132,7 @@ def decide(db, cfg, ids, approve):
                 AND NOT EXISTS(SELECT 1 FROM actions WHERE finding=? AND state='pending')""",
                 (time.time(), key, key),
             )
+            kanban.decided(db, key)
             results.append(f"{aid} {state} — {outcome}")
         brief(db, cfg)
     return results

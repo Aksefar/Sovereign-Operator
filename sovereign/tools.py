@@ -14,6 +14,7 @@ from urllib.parse import urlsplit
 
 # Permission and exact argument schema are shared by the planner, UI and dispatcher.
 TOOLS = {
+    "service.get": ("services", {"alias": "service name"}),
     "list": ("read", {}),
     "read": ("read", {"path": "file"}),
     "write": ("execution", {"path": "file", "text": "text"}),
@@ -43,6 +44,7 @@ TOOLS = {
 }
 
 RISKS = {
+    "services": "Authenticated GET to the configured endpoint.",
     "execution": "Runs local code or changes workspace files.",
     "browser": "External site. May send data, submit forms or make purchases.",
     "desktop": "Live screen. May expose private data or control the focused app.",
@@ -52,8 +54,8 @@ MAX_FILE = 65536
 BROWSER_AGENT = "SovereignOperatorAutomation"
 
 
-class ToolError(ValueError):
-    pass
+if __name__ != "__main__":
+    from .security import ToolError, allowed_host, allowlist, check_app, critic, service
 
 
 def validate(name, args, settings):
@@ -90,6 +92,9 @@ def validate(name, args, settings):
         len(args["text"]) > 1000 or not args["text"].isascii()
     ):
         raise ToolError("Desktop typing accepts up to 1,000 ASCII characters.")
+    if "path" in args and (args["path"] or args.get("command") not in ("pwd", "ls")):
+        check_filename(args["path"])
+    critic(name, args, group, settings)
     return group
 
 
@@ -189,11 +194,21 @@ def shell(root, action, data, stop):
     return command(root, cmd, data, stop)
 
 
-def file_path(root, filename):
+def check_filename(filename):
     # A single directory also rules out traversal via intermediate symlinks.
     if (
         not filename
         or filename.startswith(".")
+        or filename.casefold().endswith((".key", ".pem", ".p12", ".secret"))
+        or filename.casefold()
+        in {
+            "cookies.txt",
+            "cookies.json",
+            "credentials.json",
+            "secrets.json",
+            "id_rsa",
+            "id_ed25519",
+        }
         or any(c in filename for c in "/\\:")
         or not filename.isprintable()
         or len(filename) > 200
@@ -202,6 +217,10 @@ def file_path(root, filename):
         or (os.name == "nt" and Path(filename).is_reserved())
     ):
         raise ToolError("Use a plain file name in the operator workspace.")
+
+
+def file_path(root, filename):
+    check_filename(filename)
     path = root / filename
     try:
         info = path.lstat()
@@ -252,44 +271,52 @@ def local(home, name, args, stop):
     return shell(root, args["command"], data, stop)
 
 
-def desktop(name, args, stop):
+def desktop(name, args, stop, apps=()):
     import pyautogui as gui
     from PIL import ImageGrab
 
     if name != "desktop.capture" and stop.wait(3):
         raise InterruptedError
     check(stop)
+    check_app(apps)
     point = (args.get("x"), args.get("y"))
     if point[0] is not None and not gui.onScreen(*point):
         raise ToolError("Point is off screen.")
+    if apps and point[0] is not None:
+        check_app(apps, point)
     if name == "desktop.move":
         gui.moveTo(*point)
     elif name == "desktop.click":
+        check_app(apps, point)
         gui.click(*point, button=args["button"])
     elif name == "desktop.drag":
         if not gui.onScreen(args["toX"], args["toY"]):
             raise ToolError("Destination is off screen.")
+        check_app(apps, (args["toX"], args["toY"]))
         gui.moveTo(*point)
         check(stop)
+        check_app(apps, point)
         gui.mouseDown()
         try:
             for n in range(1, 21):
                 check(stop)
-                gui.moveTo(
-                    *(
-                        round(point[i] + (args[k] - point[i]) * n / 20)
-                        for i, k in enumerate(("toX", "toY"))
-                    ),
-                    _pause=False,
+                next_point = tuple(
+                    round(point[i] + (args[k] - point[i]) * n / 20)
+                    for i, k in enumerate(("toX", "toY"))
                 )
+                check_app(apps, next_point)
+                gui.moveTo(*next_point, _pause=False)
                 stop.wait(0.02)
         finally:
             gui.mouseUp()
     elif name == "desktop.scroll":
+        if apps:
+            check_app(apps, gui.position())
         gui.scroll(args["amount"])
     elif name == "desktop.type":
         for char in args["text"]:
             check(stop)
+            check_app(apps)
             gui.write(char, interval=0.02, _pause=False)
     elif name == "desktop.hotkey":
         keys = args["keys"].lower().split("+")
@@ -297,6 +324,7 @@ def desktop(name, args, stop):
             raise ToolError("Unknown key combination.")
         gui.hotkey(*keys)
     check(stop)
+    check_app(apps)
     screen = ImageGrab.grab().convert("RGB")
     buf = io.BytesIO()
     screen.save(buf, format="JPEG", quality=75)
@@ -315,6 +343,16 @@ class Browser:
     """One temporary browser per turn. Keep the same page across approved calls."""
 
     driver = browser = page = None
+    hosts: frozenset[str] = frozenset()
+
+    async def restrict(self, route):
+        if not allowed_host(route.request.url, self.hosts):
+            return await route.abort()
+        # Playwright's continue_ can follow redirects without another route callback.
+        response = await route.fetch(max_redirects=0, timeout=10000)
+        if 300 <= response.status < 400:
+            return await route.abort()
+        await route.fulfill(response=response)
 
     async def close(self):
         try:
@@ -344,6 +382,9 @@ class Browser:
                 user_agent=f"Mozilla/5.0 AppleWebKit/537.36 Chrome/{self.browser.version} Safari/537.36 {BROWSER_AGENT}",
             )
             self.page.set_default_timeout(10000)
+            if self.hosts:
+                await self.page.context.route("**/*", self.restrict)
+                await self.page.context.route_web_socket("**/*", lambda ws: ws.close())
         page = self.page
         if name != "browser.navigate":
             # Flush any navigations that arrived while the operator was reviewing.
@@ -352,16 +393,25 @@ class Browser:
             if page.url != expected:
                 raise ToolError("Page changed during approval. Request a new action.")
         if name == "browser.navigate":
-            await page.goto(args["url"], wait_until="domcontentloaded")
+            response = await page.goto(args["url"], wait_until="domcontentloaded")
+            if response is not None and not response.ok:
+                raise ToolError(f"Navigation failed (HTTP {response.status}).")
         elif name == "browser.click":
             await page.locator(args["selector"]).click()
         elif name == "browser.fill":
-            await page.locator(args["selector"]).fill(args["text"])
+            field = page.locator(args["selector"])
+            if await field.evaluate(
+                """el => el.type === "password" || /password|cc-|one-time-code/.test(el.autocomplete || "")"""
+            ):
+                raise ToolError("Credential and payment entry is blocked.")
+            await field.fill(args["text"])
         text = await page.locator(
             args["selector"] if name == "browser.scrape" else "body"
         ).inner_text()
         image = await page.screenshot(type="jpeg", quality=75, timeout=5000)
-        return page.url + "\n" + text[:6000], image
+        from .privacy import redact
+
+        return redact(page.url + "\n" + text)[:6000], image
 
     async def run(self, name, args, headed, stop):
         task = asyncio.create_task(self.action(name, args, headed))
@@ -377,11 +427,43 @@ class Browser:
 
 
 class Tools:
-    def __init__(self, home, stop):
+    def __init__(self, home, stop, backends=None):
         self.home = home
         self.stop = stop
         self.browser = Browser()
         self.runner = asyncio.Runner()
+        self.backends = {
+            "local_desktop": self.workspace,
+            "sandbox_workspace": self.workspace,
+            "shell": self.workspace,
+            "browser": self.browse,
+            "os_input": self.os_input,
+            "service": self.authenticated,
+        }
+        self.backends.update(backends or {})
+
+    def workspace(self, name, args, settings):
+        return local(self.home, name, args, self.stop), None
+
+    def os_input(self, name, args, settings):
+        return desktop(name, args, self.stop, allowlist(settings, "apps"))
+
+    def authenticated(self, name, args, settings):
+        return service(args["alias"]), None
+
+    def browse(self, name, args, settings):
+        hosts = allowlist(settings, "hosts")
+        if self.browser.page and (
+            hosts != self.browser.hosts
+            or not allowed_host(self.browser.page.url, hosts)
+        ):
+            raise ToolError(
+                "Browser policy or destination changed. Start another turn."
+            )
+        self.browser.hosts = frozenset(hosts)
+        return self.runner.run(
+            self.browser.run(name, args, settings["headed"], self.stop)
+        )
 
     def close(self):
         try:
@@ -394,13 +476,15 @@ class Tools:
         if group != "read" and not approved:
             raise ToolError("Approval required.")
         check(self.stop)
-        if group == "browser":
-            return self.runner.run(
-                self.browser.run(name, args, settings["headed"], self.stop)
-            )
-        if group == "desktop":
-            return desktop(name, args, self.stop)
-        return local(self.home, name, args, self.stop), None
+        backend = {
+            "browser": "browser",
+            "desktop": "os_input",
+            "services": "service",
+        }.get(
+            group,
+            "shell" if name == "shell" else settings.get("backend", "local_desktop"),
+        )
+        return self.backends[backend](name, args, settings)
 
 
 if __name__ == "__main__":

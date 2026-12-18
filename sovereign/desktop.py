@@ -5,6 +5,7 @@ import sys
 import threading
 from contextlib import closing
 
+from .gateway import command
 from .store import connect
 from .supervisor import daemon
 from .web import server
@@ -69,11 +70,19 @@ def launch(cfg, port, stop):
     from PySide6.QtGui import QIcon, QKeySequence, QShortcut
     from PySide6.QtWebEngineCore import QWebEnginePage, QWebEngineSettings
     from PySide6.QtWebEngineWidgets import QWebEngineView
-    from PySide6.QtWidgets import QApplication, QMainWindow
+    from PySide6.QtWidgets import (
+        QApplication,
+        QFileDialog,
+        QMainWindow,
+        QMenu,
+        QSystemTrayIcon,
+    )
 
     from .web import STATIC
 
     app = QApplication.instance() or QApplication(["Sovereign Operator"])
+    if not isinstance(app, QApplication):
+        raise RuntimeError("Qt GUI unavailable")
     app.setApplicationName("Sovereign Operator")
     app.setWindowIcon(QIcon(str(STATIC / "logo.svg")))
 
@@ -111,12 +120,61 @@ def launch(cfg, port, stop):
         view.setPage(page)
         view.setContextMenuPolicy(Qt.ContextMenuPolicy.NoContextMenu)
         window.setCentralWidget(view)
+
+        def download(item):
+            url = item.url()
+            if url.authority() != origin.authority() or not url.path().startswith(
+                "/operator/trace/"
+            ):
+                return
+            from pathlib import Path
+
+            name, _ = QFileDialog.getSaveFileName(
+                window, "Export session", item.suggestedFileName()
+            )
+            if name:
+                item.setDownloadDirectory(str(Path(name).parent))
+                item.setDownloadFileName(Path(name).name)
+                item.accept()
+
+        page.profile().downloadRequested.connect(download)
+        tray = QSystemTrayIcon(app.windowIcon(), window)
+        if tray.isSystemTrayAvailable():
+
+            def restore():
+                window.showNormal()
+                window.raise_()
+                window.activateWindow()
+
+            def steer(action):
+                with closing(connect(cfg, False)) as db:
+                    tray.setToolTip(
+                        "Sovereign Operator · " + command(db, action, "tray")
+                    )
+
+            menu = QMenu(window)
+            menu.addAction("Show Operator", restore)
+            menu.addAction("Hide window", window.hide)
+            menu.addSeparator()
+            menu.addAction("Pause", lambda: steer("PAUSE"))
+            menu.addAction("Resume", lambda: steer("RESUME"))
+            menu.addAction("Emergency stop", httpd.operator.emergency)
+            menu.addSeparator()
+            menu.addAction("Quit", app.quit)
+            tray.setContextMenu(menu)
+            tray.setToolTip("Sovereign Operator")
+            tray.activated.connect(
+                lambda reason: restore()
+                if reason == QSystemTrayIcon.ActivationReason.Trigger
+                else None
+            )
+            tray.show()
         shortcut = QShortcut(QKeySequence("Ctrl+Shift+F12"), window)
-        shortcut.activated.connect(httpd.operator.halt)
+        shortcut.activated.connect(httpd.operator.emergency)
         release = None
         if os.environ.get("QT_QPA_PLATFORM") != "offscreen":
             try:
-                release = register_stop(window, httpd.operator.halt)
+                release = register_stop(window, httpd.operator.emergency)
             except Exception:
                 print(
                     "Global stop shortcut unavailable. Use the window shortcut or Emergency stop.",
@@ -145,4 +203,6 @@ def launch(cfg, port, stop):
             worker.join()
             if release:
                 release()
+            tray.hide()
+            page.profile().downloadRequested.disconnect(download)
             window.close()

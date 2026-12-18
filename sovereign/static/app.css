@@ -898,3 +898,255 @@ dialog img {
     padding-bottom: 14px;
   }
 }
+
+/* Session tools and task board */
+#session,
+.page.wide {
+  width: calc(100% - 48px);
+  margin: 0 auto;
+}
+#session,
+.verified,
+.task-meta,
+.tags,
+.task-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+#session {
+  padding: 10px 0;
+  gap: 12px;
+}
+#session small {
+  margin: 0;
+}
+#session a,
+#session button,
+.promote {
+  font-size: 12px;
+  color: var(--sub);
+  padding: 0 6px;
+  height: 28px;
+  border-radius: 6px;
+}
+.promote {
+  margin: 4px -6px -4px auto;
+  font-size: 11px;
+}
+.verified {
+  color: var(--green);
+  margin-top: 10px;
+  gap: 4px;
+}
+.verified .icon {
+  width: 14px;
+}
+.page.wide {
+  padding: 30px 0 0;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+}
+.total {
+  font-size: 14px;
+  vertical-align: middle;
+  font-weight: 480;
+  color: var(--muted);
+  margin-left: 6px;
+}
+.board {
+  display: grid;
+  grid-template-columns:
+    repeat(3, minmax(147px, 1fr)) minmax(176px, 1.08fr)
+    repeat(2, minmax(147px, 1fr));
+  gap: 10px;
+  margin: 10px -8px 0;
+  padding: 0 8px 16px;
+  overflow: auto;
+  flex: 1;
+  scrollbar-width: thin;
+}
+.lane {
+  border-radius: 10px;
+  background: var(--sidebar);
+  border: 1px solid var(--line);
+  padding: 0 7px 8px;
+  min-height: min(100%, 520px);
+  height: max-content;
+  min-width: 0;
+}
+.lane .inline {
+  height: 46px;
+  gap: 7px;
+  color: var(--muted);
+  padding: 0 4px;
+  font-size: 12px;
+}
+.lane h3 {
+  font-size: 12px;
+  color: var(--text);
+  font-weight: 570;
+  margin-right: auto;
+}
+.mark {
+  width: 10px;
+  height: 10px;
+  border: 1.5px dashed var(--muted);
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+.queued .mark {
+  border-style: solid;
+}
+.in_progress .mark {
+  border: 3px solid #6c8ed1;
+}
+.awaiting_approval .mark {
+  border: 3px solid #bf9148;
+}
+.done .mark {
+  background: var(--green);
+  border: 0;
+}
+.blocked .mark {
+  background: var(--red);
+  border: 0;
+  border-radius: 2px;
+}
+.lane.drop {
+  border-color: var(--muted);
+  background: var(--hover);
+}
+.task {
+  width: 100%;
+  height: auto;
+  padding: 11px;
+  text-align: left;
+  display: grid;
+  justify-content: stretch;
+  grid-template-columns: minmax(0, 1fr);
+  white-space: normal;
+  overflow-wrap: anywhere;
+  box-shadow: 0 1px 3px #00000006;
+  margin: 0 0 7px;
+}
+.task[draggable="true"] {
+  cursor: grab;
+}
+.task.dragging {
+  opacity: 0.4;
+}
+.task strong {
+  font-size: 13px;
+  font-weight: 520;
+  display: -webkit-box;
+  -webkit-line-clamp: 5;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.task-meta,
+.task small,
+.tags span,
+.lane-hint {
+  font-size: 11px;
+  font-weight: 450;
+  color: var(--muted);
+}
+.task-meta {
+  justify-content: space-between;
+  font-variant-numeric: tabular-nums;
+}
+.priority.urgent,
+.danger.plain {
+  color: var(--red);
+}
+.priority.high {
+  color: var(--text);
+  font-weight: 600;
+}
+.tags {
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.tags span {
+  padding: 2px 6px;
+  border-radius: 5px;
+  background: var(--hover);
+  color: var(--sub);
+}
+.add-task.plain,
+.lane-hint {
+  justify-content: start;
+  width: 100%;
+  font-size: 12px;
+  color: var(--muted);
+  height: 30px;
+  gap: 5px;
+}
+.lane-hint {
+  padding: 4px;
+}
+.pair {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+}
+.task-actions {
+  flex-wrap: wrap;
+  margin-top: 18px;
+}
+details {
+  border-bottom: 1px solid var(--line);
+  padding: 10px 0;
+}
+summary {
+  cursor: pointer;
+  font-size: 13px;
+  font-weight: 550;
+  overflow-wrap: anywhere;
+}
+dialog label.inline {
+  display: flex;
+  gap: 8px;
+}
+dialog input[type="checkbox"] {
+  width: auto;
+  margin: 0;
+}
+@media (max-width: 760px) {
+  #session,
+  .page.wide {
+    width: calc(100% - 28px);
+  }
+  #session {
+    gap: 4px;
+  }
+  #session a,
+  #session button,
+  #session small {
+    font-size: 11px;
+    padding: 0 3px;
+  }
+  .board {
+    grid-template-columns: repeat(6, minmax(214px, 1fr));
+  }
+  .page.wide {
+    padding-top: 22px;
+  }
+  #pause {
+    width: 24px;
+  }
+}
+@media (max-width: 410px) {
+  header .divider,
+  #session .icon {
+    display: none;
+  }
+  header {
+    gap: 4px;
+  }
+  header h1 {
+    font-size: 13px;
+  }
+}

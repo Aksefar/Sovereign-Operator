@@ -40,3 +40,5 @@ core.[0-9]*
 *.secret
 secrets.*
 .playwright/
+.mypy_cache/
+*.tsbuildinfo

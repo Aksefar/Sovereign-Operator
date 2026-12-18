@@ -1,8 +1,8 @@
 # Sovereign Operator
 
-A local desktop assistant for conversation and approval-gated computer use. The Qt window serves four views from a loopback API and keeps chats, screenshots, settings, decisions and token accounting in SQLite.
+A local desktop assistant for conversation and approval-gated computer use. The Qt window serves six views from a loopback API and keeps chats, screenshots, settings, decisions and token accounting in SQLite.
 
-![The Operator view on a clean installation](docs/cockpit.png)
+![The Chat view on a clean installation](docs/cockpit.png)
 
 ## Install and launch
 
@@ -19,10 +19,26 @@ Linux needs a graphical desktop with Chromium sandbox support, Qt system librari
 
 ## First run
 
-- **Operator** starts with no conversations. Add a model to chat, press Enter to send and Shift+Enter for a line break. The compose icon starts a new conversation. Quick actions work without a model. Each turn can run up to 12 steps. The thread shows streamed text, tool arguments, status, output and any captured screen.
+- **Chat** starts with no conversations. Add a model to chat, press Enter to send and Shift+Enter for a line break. The compose icon starts a new conversation. Quick actions work without a model. Each turn can run up to 12 steps. The thread shows streamed text, tool arguments, status, output and any captured screen.
+- **Kanban** tracks chat goals, local tasks and scheduler jobs.
+- **Skills** stores versioned workflows and their verification checks.
 - **Approvals** shows active requests. Check the full arguments and destination before choosing Approve or Reject. Approval is valid for one proposed step. A rejection ends the turn. Stopping or restarting invalidates outstanding requests.
 - **Models** lets you add and enable a provider in one form. Check the provider catalog, enable or disable routing, and edit token and request limits from the list.
 - **Settings** follows the OS theme until you choose Light or Dark. The toolbar also toggles themes. Set computer permissions and optional phone delivery here.
+
+## Kanban, skills and memory
+
+Create a task from **Kanban → New task**, from a user message with **Add to Kanban**, or from **Approvals → Approved brief items**. A brief promotion creates a follow-up. It grants no permissions. The board saves tags, priority, session, trace and scheduler links in the workspace database. Within each column, urgent tasks come first, then the most recently updated at each priority.
+
+- Drag between Backlog, Queued, In Progress and Blocked or use the card's status menu. Queueing alone never runs a prompt. **Run in chat** starts the saved title as a new request with your enabled models. Save edits first. A text-only answer returns to Backlog.
+- Scheduler inputs start in Queued and the daemon owns their status. Active chat cards and scheduler jobs allow priority and tag edits. Only the worker can enter Awaiting Approval or Done. Rejections, failed checks, stops and unverified manual handoffs go to Blocked. A manual handoff closes the older CLI review without claiming the external action happened.
+- Open the linked chat to inspect the result. A turn needs successful tool checks to reach Done. The host checks a write by reading the bytes back, commands and scripts by exit status and output, reads by output digest, browser and desktop steps by screenshot receipt, and authenticated GETs by HTTP success. The scheduler runs evidence tests before queueing review and checks the actual shortlist or staged draft after approval. Receipts cover the observed step. For example, a screenshot cannot establish settlement of a payment.
+
+**Save skill** records up to 12 checked steps since the last failure in a chat. After recovery the manifest includes a checklist derived from the failed step and a check for the first successful result. Reusing the name creates an immutable version. **Fork** copies a selected version under a new name. **Inspect & replay** expands individual arguments and expected SHA-256 values. Review all arguments, including any saved file contents. Every replay uses a new session, current policy and new approvals. Exact playback needs no inference. Optionally summarize the verified checks through the local model router, which skips remote endpoints even on failover. Changing output or pixels stops replay. A mismatch cannot undo an action that has run.
+
+**Skills → Import** scans JSON before registration. A skill has exactly `name`, `guards` (a list of checklist strings) and `steps` (a list of objects with `tool`, `args` and lowercase hex `sha256`). Copy the JSON manifest from an inspected version to transfer it. Imports accept only list, read and fixed read-only shell operations. MCP entries contain only `name` and `url`. Set `SO_MCP_URLS` to a comma-separated list of exact credential-free HTTPS URLs. Registration records metadata only. It never starts a server, installs code or grants tools.
+
+**Markdown** and **JSON** in the chat toolbar export session timelines with model names, calls, decisions, local screenshot references and checks. Exports can contain private text. Keep them private. **Settings → Review memory** shows preferences, episodic runs, entities and facts, and procedures with sources, times and confidence. Confidence is supplied by the operator or reflects the record type. Observed events use 1 and unverified source evidence uses 0.5. Each tier keeps the latest value per subject and 200 recent subjects. Source runs and skill versions remain intact. Only your eight newest explicit notes, up to 2,000 characters in total, are included as untrusted context in chat.
 
 ## Computer use
 
@@ -37,7 +53,17 @@ Linux needs a graphical desktop with Chromium sandbox support, Qt system librari
 
 The operator asks the selected model for plain text or one structured JSON action. It checks the exact tool name, arguments and current permissions before dispatch. Free-form shell strings are rejected. Tool results and web content can contain misleading instructions. Review every action independently, especially login, message, purchase or system changes. Never put passwords or other sensitive material in prompts, tool inputs or captured windows.
 
-The app persists the transcript and screenshots locally without encryption. Chat sends recent context, including tool text, to enabled models and may switch providers on failover. **Share screenshots with models** is off by default. Turning it on allows the most recent capture to accompany the next request in the same turn. Choose a vision-capable model for this feature.
+The app persists the transcript and screenshots locally without encryption. Chat sends recent context, including tool text, to enabled models and may switch providers on failover. Screenshots stay on the desktop, even if an earlier installation enabled image sharing. Text filtering cannot protect credentials embedded in pixels.
+
+## Host controls
+
+Use **Settings → Edit policy** to choose `local_desktop` or `sandbox_workspace`. The latter confines tool dispatch to the workspace, fixed shell commands and QuickJS. It is an application policy, without VM isolation. Model traffic, scheduled feeds and configured notifications run separately. The deterministic Critic Gate checks tool schema, permissions, sensitive arguments, workspace paths, service aliases, destinations and restricted shortcuts before approval and again at dispatch.
+
+App and browser allowlists are optional. Empty lists leave the individual permissions and approval checks in force. Use exact executable names on X11 and Windows, application names on macOS, and exact hostnames for browser traffic. With an app list, the operator checks foreground identity after the focus delay and checks pointer targets during input. Unverifiable targets fail closed. Focus can still change and captures include the whole display. With a browser list, subrequests are checked and redirects and web sockets are blocked. Use workspace mode for untrusted material.
+
+To authorize a fixed service, choose a short uppercase alias and set `SO_SERVICE_<ALIAS>_URL` to its exact HTTPS URL without user info, query or fragment. Set exactly one of `SO_SERVICE_<ALIAS>_TOKEN` or `SO_SERVICE_<ALIAS>_COOKIE` privately. Restart, enable **Authenticated services**, then use **Browser → get** with the alias. After approval, the host adds the bearer token or cookie to a GET. Redirects are refused. Only the alias and success status return to the transcript. Model API keys are likewise resolved by the host adapters. Configured secrets and recognizable credential formats are filtered from text. Avoid putting sensitive data in chat, files, screens or URLs. A filter cannot recognize every unlabeled or transformed secret.
+
+Use the tray menu where supported to hide or restore the window, pause, resume, stop or quit. Pause cancels the active turn and prevents new turns and cycles until resume. Emergency stop invalidates live approvals and signals the active turn and cycle. It cannot retract a sent request. Closing the main window quits.
 
 ## Models and credentials
 
@@ -56,6 +82,19 @@ Leave both channels blank for local-only decisions. A configured channel shows R
 
 A pending chat action sends its ID, summary, risk and single-use code to each configured channel. Alerts abbreviate long targets and omit text and script contents. Review the full action on the desktop if needed. Reply with `APPROVE <code>` or `REJECT <code>` on the first line within ten minutes. While waiting, the app polls approximately every ten seconds. Only the first valid decision wins. Keep the app open and protect both inboxes. Disconnecting stops future delivery. Remove unused credential entries from .env when retiring a channel.
 
+### Steering and the local bridge
+
+Enable **Remote steering** in Settings to poll configured senders even without a pending approval. New commands within ten minutes of receipt are deduplicated by delivery ID. SMS uses your configured Twilio number pair. For email steering set a private `SO_STEERING_TOKEN` of at least 16 characters, restart and include `AUTH <token>` on a second line. Codes for live approvals work independently, without steering. Keep control of these accounts. Carrier and mailbox security determine who can issue commands.
+
+| Command | Result |
+| --- | --- |
+| `STATUS` | Pause state, open card count and pending approval count |
+| `PAUSE`, `RESUME` | Persist the control change in this workspace |
+| `TASK <title>` | Add a backlog item, up to 240 characters |
+| `APPROVE <code>`, `REJECT <code>` | Decide a live tool request once, before expiry |
+
+For a trusted local chat adapter, set `SO_BRIDGE_SECRET` to a random secret of at least 32 characters and restart the desktop or web runtime. POST the UTF-8 command as the raw body to `/bridge` on loopback. Supply `X-Timestamp` as Unix seconds and `X-Signature` as the lowercase hex HMAC-SHA256 of the timestamp, a literal dot and the exact body bytes with that secret. The time window is 60 seconds. Repeated signatures cannot repeat an action. Browser origins are refused. The bridge is disabled when the secret is unset. Authenticate the sender in your adapter and keep the Operator API private.
+
 ## Optional CLI workflows
 
 The original source-matching scheduler, evidence checks, private shortlist and draft workflow remain accessible through the CLI. Their pending actions appear in Approvals. Human-only CLI decisions record a manual handoff and never invoke chat tools. Phone replies apply to live chat tool requests.
@@ -64,6 +103,9 @@ In the repo, activate the environment using `. .venv/bin/activate` on Unix or `.
 
 ```sh
 python -m sovereign status
+python -m sovereign board
+python -m sovereign control STATUS
+python -m sovereign trace --help
 python -m sovereign add-task --help
 python -m sovereign run-once
 python -m sovereign brief
@@ -107,6 +149,7 @@ Run the following after installation with the virtual environment active.
 python -m pip install -r requirements-dev.txt
 python -m ruff check install.py sovereign tests
 python -m ruff format --check install.py sovereign tests
+python -m mypy sovereign install.py
 python -m unittest discover -v
 python -m tests.desktop_smoke
 ```

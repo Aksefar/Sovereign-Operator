@@ -8,7 +8,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs
 
-from . import api
+from . import api, gateway, memory, skills
 from .cockpit import change_port, read_api, update
 from .config import effective
 from .inputs import submit
@@ -21,9 +21,10 @@ from .supervisor import ERRORS, Paused, background_cycle
 from .tools import BROWSER_AGENT, ToolError
 
 STATIC = Path(__file__).with_name("static")
-PAGES = ("/", "/approvals", "/settings", "/models", "/models/new")
+PAGES = ("/", "/kanban", "/skills", "/approvals", "/settings", "/models", "/models/new")
 ASSETS = {
     "/app.css": "text/css",
+    "/workspace.js": "text/javascript",
     "/app.js": "text/javascript",
     "/icons.svg": "image/svg+xml",
     "/inter.woff2": "font/woff2",
@@ -36,6 +37,7 @@ def server(cfg, port, stop=None):
     stop = stop or threading.Event()
 
     class Cockpit(ThreadingHTTPServer):
+        operator: Operator
         daemon_threads = False
         allow_reuse_address = True
         worker = None
@@ -57,6 +59,8 @@ def server(cfg, port, stop=None):
                 self.worker.join()
 
     class Handler(BaseHTTPRequestHandler):
+        server: Cockpit
+
         def setup(self):
             super().setup()
             self.connection.settimeout(10)
@@ -90,6 +94,12 @@ def server(cfg, port, stop=None):
                 "Content-Security-Policy",
                 "default-src 'self'; object-src 'none'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
             )
+            if self.path.startswith("/operator/trace/") and code == 200:
+                self.send_header(
+                    "Content-Disposition",
+                    'attachment; filename="session-' + self.path.split("/")[-1] + '"',
+                )
+                self.send_header("Cache-Control", "no-store")
             self.send_header("Content-Length", str(len(content)))
             self.end_headers()
             self.wfile.write(content)
@@ -114,6 +124,21 @@ def server(cfg, port, stop=None):
                         return self.reply(
                             200, api.snapshot(db, self.server.operator, self.path)
                         )
+                    if self.path.startswith("/operator/trace/"):
+                        session, fmt = self.path.split("/")[-1].split(".")
+                        if not session.isdecimal() or len(session) > 18:
+                            raise FileNotFoundError
+                        return self.reply(
+                            200,
+                            skills.timeline(db, int(session), fmt).encode(),
+                            "application/octet-stream",
+                        )
+                    if self.path.startswith("/operator/skill/"):
+                        return self.reply(
+                            200, skills.detail(db, int(self.path.split("/")[-1]))
+                        )
+                    if self.path == "/operator/memory":
+                        return self.reply(200, memory.entries(db))
                     if self.path.startswith("/operator/image/"):
                         row = db.execute(
                             "SELECT image FROM messages WHERE id=?",
@@ -132,6 +157,20 @@ def server(cfg, port, stop=None):
 
         def do_POST(self):
             if (
+                self.allowed()
+                and self.path == "/bridge"
+                and not self.headers.get("Origin")
+            ):
+                try:
+                    size = int(self.headers.get("Content-Length", "0"))
+                    if not 0 < size <= 2048:
+                        raise ValueError
+                    with closing(connect(cfg, False)) as db:
+                        result = gateway.bridge(db, self.rfile.read(size), self.headers)
+                    return self.reply(200, dict(status=result))
+                except ERRORS:
+                    return self.send_error(403)
+            if (
                 not self.allowed()
                 or self.headers.get("Origin") != "http://" + self.headers["Host"]
             ):
@@ -142,7 +181,12 @@ def server(cfg, port, stop=None):
                 size = int(self.headers.get("Content-Length", "0"))
                 if not 0 < size <= 32768:
                     return self.send_error(413)
-                fields = parse_qs(self.rfile.read(size).decode(), strict_parsing=True)
+                fields = parse_qs(
+                    self.rfile.read(size).decode(),
+                    strict_parsing=True,
+                    keep_blank_values=self.path
+                    in ("/operator/preferences", "/operator/card"),
+                )
                 if not secrets.compare_digest(fields.pop("token", [""])[0], token):
                     return self.send_error(403)
                 with closing(connect(cfg, False)) as db:
@@ -203,4 +247,5 @@ def server(cfg, port, stop=None):
 
     httpd = Cockpit(("127.0.0.1", port), Handler)
     httpd.operator = Operator(cfg)
+    gateway.start(cfg, stop, httpd.operator)
     return httpd
