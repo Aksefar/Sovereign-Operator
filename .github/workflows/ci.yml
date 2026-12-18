@@ -9,7 +9,6 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Playwright 1.56 provides a Chromium headless shell for Ubuntu 24.04.
         os: [ubuntu-24.04, windows-latest]
         python: ["3.11", "3.13"]
     runs-on: ${{ matrix.os }}
@@ -38,6 +37,9 @@ jobs:
             libegl1 libgl1 libgbm1 libxcb-cursor0 libxcb-dri3-0 libxkbcommon-x11-0 \
             libxkbfile1 libxtst6 libxcomposite1 libxdamage1 libxrandr2 libnss3 \
             libasound2t64 libatk-bridge2.0-0t64 libcups2t64 libpango-1.0-0 libcairo2
+          # Use the installed browser covered by Ubuntu's sandbox policy.
+          chrome="$(command -v google-chrome)"
+          echo "SO_CHROMIUM=$chrome" >> "$GITHUB_ENV"
       - name: Check Unix scripts
         if: runner.os == 'Linux'
         run: |
@@ -50,6 +52,7 @@ jobs:
         shell: cmd
         run: |
           call install.bat || exit /b 1
+          .venv\Scripts\python.exe -c "import sys; assert sys.version.startswith('${{ matrix.python }}.')" || exit /b 1
           call start.bat --help || exit /b 1
       - name: Verify native window and shutdown
         if: runner.os == 'Windows' && matrix.python == '3.13'
@@ -57,7 +60,4 @@ jobs:
         run: .\.venv\Scripts\python.exe -m tests.desktop_smoke
       - name: Test chat and browser tools in Chromium
         if: runner.os == 'Linux' && matrix.python == '3.13'
-        run: |
-          python -m pip install playwright==1.56.0
-          python -m playwright install chromium --only-shell
-          python -m unittest -v tests.browser_smoke
+        run: .venv/bin/python -m unittest -v tests.browser_smoke

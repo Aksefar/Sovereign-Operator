@@ -1,27 +1,37 @@
 """Fresh workspaces, six views, stable forms and real browser control on loopback."""
 
-import shutil
+import os
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from playwright.sync_api import expect, sync_playwright
 
 from sovereign.preferences import DEFAULTS
-from sovereign.tools import Tools
+from sovereign.tools import Tools, chromium_path
 from sovereign.web import PAGES, server
 from tests.http_fixtures import endpoints
 from tests.test_interfaces import serving
 from tests.test_operator import Workspace
 
 
-class Browser(Workspace):
+class BrowserWorkspace(Workspace):
     populated = False
 
+    def setUp(self):
+        browser = os.getenv("SO_CHROMIUM")
+        super().setUp()
+        if browser:
+            os.environ["SO_CHROMIUM"] = browser
+
+
+class Browser(BrowserWorkspace):
     def setUp(self):
         super().setUp()
         self.base = "http://" + self.enterContext(serving(server(self.cfg, 0)))
         pw = self.enterContext(sync_playwright())
-        browser = pw.chromium.launch(executable_path=shutil.which("chromium"))
+        browser = pw.chromium.launch(
+            executable_path=chromium_path(), chromium_sandbox=True
+        )
         self.addCleanup(browser.close)
         self.page = browser.new_page(
             viewport={"width": 1280, "height": 800}, color_scheme="dark"
@@ -230,9 +240,7 @@ class Browser(Workspace):
                 )
 
 
-class BrowserTools(Workspace):
-    populated = False
-
+class BrowserTools(BrowserWorkspace):
     def test_playwright_navigation_form_and_screenshot(self):
         class Form(BaseHTTPRequestHandler):
             def log_message(self, *args):

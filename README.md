@@ -154,7 +154,7 @@ python -m unittest discover -v
 python -m tests.desktop_smoke
 ```
 
-The desktop smoke test opens a temporary workspace, waits for a connected Qt window, opens the Add Model dialog, and closes it. On a headless Linux machine with Chromium sandbox support, use `QT_QPA_PLATFORM=offscreen python -m tests.desktop_smoke`. The optional Chromium interaction tests run with
+The desktop smoke test opens a temporary workspace, waits for a connected Qt window, opens the Add Model dialog, and closes it. On a headless Linux machine with Chromium sandbox support, use `QT_QPA_PLATFORM=offscreen python -m tests.desktop_smoke`. The optional Chromium tests use the same sandbox and browser path as the operator. On Ubuntu with restricted user namespaces, set `SO_CHROMIUM` to an installed browser covered by an AppArmor profile, such as `/usr/bin/google-chrome`. You can skip the browser download in that case.
 
 ```sh
 python -m pip install playwright==1.56.0
