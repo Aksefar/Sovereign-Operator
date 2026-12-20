@@ -1,0 +1,6 @@
+apiVersion: 1
+providers:
+  - name: CI
+    type: file
+    options:
+      path: /ci

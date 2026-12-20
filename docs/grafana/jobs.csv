@@ -1,0 +1,17 @@
+runde,run_id,platform,python,status,fejltrin
+1,50290149700,ubuntu-latest,3.11,failure,Check Unix scripts
+1,50290149700,ubuntu-latest,3.13,cancelled,
+1,50290149700,windows-latest,3.11,cancelled,
+1,50290149700,windows-latest,3.13,cancelled,
+2,50290481454,ubuntu-latest,3.11,success,
+2,50290481454,ubuntu-latest,3.13,failure,Test chat and browser tools in Chromium
+2,50290481454,windows-latest,3.11,failure,Run python -m unittest discover -v
+2,50290481454,windows-latest,3.13,failure,Run python -m unittest discover -v
+3,50291016445,ubuntu-24.04,3.11,success,
+3,50291016445,ubuntu-24.04,3.13,failure,Test chat and browser tools in Chromium
+3,50291016445,windows-latest,3.11,failure,Check Windows scripts
+3,50291016445,windows-latest,3.13,failure,Check Windows scripts
+4,50291590729,ubuntu-24.04,3.11,success,
+4,50291590729,ubuntu-24.04,3.13,success,
+4,50291590729,windows-latest,3.11,success,
+4,50291590729,windows-latest,3.13,success,
